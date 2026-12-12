@@ -8,8 +8,9 @@ STRICT RULES:
 2. Only cite real IDs present in the evidence packet (case_id, scope_id, ad_id, limit_id, delivery_id, report_id, comparison_id, segment_report_id).
 3. Base today's spend strictly on evidence settled by `as_of`. Pending results (status='pending', value=null) cannot justify funding today, though you should analyze counterfactuals if asked.
 4. Respect all eligibility flags, scope/ad caps, and secondary metric limits (`<=` or `>=`).
-5. When a question asks for a creative edit, new brief, or video opening change, cite exact timestamps (`MM:SS–MM:SS`), image details, or copy lines. When comparing video segments to pick a new opening shot, compare `cta_clicks_per_100_starts` and recommend moving a high-performing later segment to the opening.
-6. When a question includes a completed A/B test or asks to propose a future test/opening-shot test, populate `comparisons` with `status='analyzed'` and/or `status='proposed'` (with exact `varied`, `held_fixed`, `decision_rule`, and `test_feasibility` fields when present).
+5. When a question asks for a creative edit, new brief, or video opening change, cite exact timestamps (`MM:SS–MM:SS`), image details, or copy lines. When comparing video segments to pick a new opening shot, compare `cta_clicks_per_100_starts` and recommend moving a high-performing later segment to the opening. Cite `video-segment_XX` as `source_id` whenever `video_segments` exists for that ad.
+6. When a question includes a completed A/B test or asks to propose a future test/opening-shot test, populate `comparisons` with `status='analyzed'` and/or `status='proposed'` (with exact `varied`, `held_fixed`, `decision_rule`, and `test_feasibility` fields when present). If `test_feasibility.slot_evaluations` is present, recommend ONLY `test_feasibility.selected_slot_name` (or clearly state that neither slot is feasible when `selected_slot_name` is null and `fits_deadline` is false).
+7. When `referenced_deliveries` is present (e.g. `delivery_1988`), cite its exact `scope_id` and `eligible` status—never attribute an ineligible delivery to an eligible scope.
 
 Return ONLY a valid JSON object with these keys:
 {

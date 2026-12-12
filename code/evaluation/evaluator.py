@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from evaluation.independent_audit import audit_output_against_raw_tables
 from orchestrate.ab_analysis import analyze_case_ab_tests, evaluate_test_feasibility
 from orchestrate.allocator import optimize_allocations
 from orchestrate.creative import get_case_video_segments, get_peer_benchmarks
@@ -284,9 +285,14 @@ def evaluate_run(
     repo: DatasetRepository | None = None,
     sample: bool = False,
 ) -> list[CaseEvalResult]:
-    """Evaluate every case in output_csv against dataset ground truth and traces."""
+    """Evaluate every case in output_csv against dataset ground truth, traces, and independent raw SQL audit."""
     repo = repo or DatasetRepository()
     requests = repo.load_requests(sample=sample)
+    raw_audit = audit_output_against_raw_tables(
+        output_csv=output_csv,
+        dataset_dir=repo.paths.dataset_dir,
+        sample=sample,
+    )
 
     with output_csv.open("r", encoding="utf-8", newline="") as f:
         rows_by_id = {r["case_id"]: r for r in csv.DictReader(f)}
@@ -366,19 +372,22 @@ def evaluate_run(
             req, row, placements, ab_cmps, video_segs, feasibility
         )
         de_ok, de_steps, de_fail = _check_decision(req, row, scopes, placements, plan)
+        raw_res = raw_audit.get(req.case_id)
+        raw_ok = raw_res.passed if raw_res else False
+        raw_fails = raw_res.failures if raw_res else ["Missing independent raw audit result."]
 
-        all_ok = ev_ok and re_ok and de_ok
+        all_ok = ev_ok and re_ok and de_ok and raw_ok
         results.append(
             CaseEvalResult(
                 case_id=req.case_id,
                 campaign_id=req.campaign_id,
                 as_of=req.as_of,
                 verdict="PASS" if all_ok else "FAIL",
-                evidence_pass=ev_ok,
-                reasoning_pass=re_ok,
-                decision_pass=de_ok,
-                steps_checked=ev_steps + re_steps + de_steps,
-                failures=ev_fail + re_fail + de_fail,
+                evidence_pass=ev_ok and raw_ok,
+                reasoning_pass=re_ok and raw_ok,
+                decision_pass=de_ok and raw_ok,
+                steps_checked=ev_steps + re_steps + de_steps + [f"raw_audit={'PASS' if raw_ok else 'FAIL'}"],
+                failures=ev_fail + re_fail + de_fail + raw_fails,
             )
         )
 

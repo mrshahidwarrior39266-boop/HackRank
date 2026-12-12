@@ -14,11 +14,12 @@ Hybrid neuro-symbolic campaign allocation agent and whole-agent evaluator for **
    - Computes `estimated_cost_usd`, `available_for_test_usd`, `fits_budget`, and `fits_deadline` for proposed tests when pricing or schedule constraints exist.
    - Indexes all 88 creative assets (`60 .jpg`, `28 .mp4`) once into a SHA256-cached descriptor store (with pure-Python JPEG/MP4 header parsing and optional Gemini multimodal enrichment) and aligns `video_segment_metrics.sqlite` windows (`MM:SS–MM:SS`).
 3. **Tool-Using Agent & Post-Verifier (`orchestrate/agent.py`, `orchestrate/llm_client.py`, `orchestrate/prompts.py`):**
-   - Batches requests (`--batch-size 5` by default) with SQLite response caching and `429` backoff for free-tier APIs (Google Gemini, Groq, OpenRouter, OpenAI-compatible) plus deterministic fallback.
-   - Runs `verify_and_repair_output` to enforce Pydantic v2 schemas, strip unverified citations, and lock allocations/metrics to deterministic ground truth.
+   - Batches requests (`--batch-size 10` supported; `--batch-size 5` default) with SQLite response caching, sub-batch JSON recovery, and `429` backoff for free-tier APIs (Google Gemini, Groq, OpenRouter, OpenAI-compatible) plus deterministic fallback, and also supports multi-turn Gemini function calling (`--agentic` via `run_case_agentic`).
+   - Runs `verify_and_repair_output` to enforce Pydantic v2 schemas, ground timestamped creative citations in `video-segment_*` (or media scenes), verify `delivery_*` scope accuracy, and lock allocations/metrics to deterministic ground truth.
    - Writes per-`case_id` traces under `code/traces/` and exact token/cost usage to `code/evaluation/usage_ledger.json`.
-4. **Whole-Agent Evaluator (`evaluation/evaluator.py`, `evaluation/usage_reporter.py`, `evaluation/main.py`):**
+4. **Whole-Agent & Independent Raw-SQLite Evaluator (`evaluation/evaluator.py`, `evaluation/independent_audit.py`, `evaluation/usage_reporter.py`, `evaluation/main.py`):**
    - Audits every scored case across **Evidence** (trace tool coverage, brief path, `as_of` cutoff, valid `source_id`s), **Reasoning** (SQLite metric parity, timestamp grounding, A/B visibility, test feasibility), and **Decision** (eligibility, secondary limit, caps, budget conservation, optimality).
+   - Runs `independent_audit.py` with **zero imports from `orchestrate.*`**, independently querying raw SQLite tables and request CSVs to verify budget, eligibility, caps, secondary limits, raw metric recomputation, `delivery_*` scope citations, `video-segment_*` timestamp citations, and test cost/deadline quotes.
    - Emits per-case verdicts to `evaluation/evaluation.md` and token/cost analysis to `evaluation/usage_report.md`.
 
 ## Setup
@@ -42,10 +43,13 @@ python code/main.py
 # Optional: enrich all 88 media assets once with Gemini multimodal before running
 python code/main.py --enrich-media
 
-# 2. Run whole-agent evaluator -> code/evaluation/evaluation.md & code/evaluation/usage_report.md
+# Optional: run multi-turn Gemini function-calling tool loop per case
+python code/main.py --agentic
+
+# 2. Run whole-agent + independent raw-SQLite evaluator -> code/evaluation/evaluation.md & code/evaluation/usage_report.md
 python code/evaluation/main.py
 
-# 3. Run unit & calibration test suite (37 sample cases + regression checks)
+# 3. Run unit, calibration, and judge-defect regression test suite (23 tests)
 pytest code/tests -v
 ```
 

@@ -42,21 +42,45 @@ _PER_ARM_PATTERNS = [
     re.compile(r"\$([0-9]+(?:\.[0-9]+)?)\s*(?:of\s+media\s+)?(?:for\s+each|per)\s+arm", re.I),
     re.compile(r"\$([0-9]+(?:\.[0-9]+)?)-per-arm", re.I),
     re.compile(r"Media\s+is\s+\$([0-9]+(?:\.[0-9]+)?)\s+per\s+arm", re.I),
+    re.compile(r"media\s+floor\s+is\s+\$([0-9]+(?:\.[0-9]+)?)\s+for\s+each\s+arm", re.I),
 ]
 _SETUP_FEE_RE = re.compile(
-    r"(?:one-time\s+\$([0-9]+(?:\.[0-9]+)?)\s+setup\s+(?:fee|charge)|setup\s+(?:fee|charge)\s+of\s+\$([0-9]+(?:\.[0-9]+)?))",
+    r"(?:one-time\s+\$([0-9]+(?:\.[0-9]+)?)\s+setup\s+(?:fee|charge)"
+    r"|setup\s+(?:fee|charge)\s+of\s+\$([0-9]+(?:\.[0-9]+)?)"
+    r"|setup\s+is\s+\$([0-9]+(?:\.[0-9]+)?)\s*(?:once)?)",
     re.I,
 )
 _NO_SETUP_RE = re.compile(r"no\s+setup\s+(?:fee|charge)", re.I)
 _BEGINS_DATE_RE = re.compile(r"begins\s+(\d{4}-\d{2}-\d{2})", re.I)
-_TAKES_UNIQUE_RE = re.compile(r"takes\s+(\d+)\s+unique\s+eligible\b", re.I)
-_DAILY_CAP_RE = re.compile(r"assign\s+(\d+)\s+per\s+arm\s+(?:each\s+)?day", re.I)
-_REVIEW_DAYS_RE = re.compile(r"Allow\s+(\w+)\s+days?\s+after\s+delivery", re.I)
+_START_MONTH_DAY_RE = re.compile(
+    r"(?:\bStart\b|test\s+slot\s+is)\s+"
+    r"(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})\b",
+    re.I,
+)
+_TAKES_UNIQUE_RE = re.compile(
+    r"(?:takes|must\s+book)\s+(\d+)\s+(?:unique|distinct)\s+eligible\b", re.I
+)
+_DAILY_CAP_RE = re.compile(
+    r"(?:(?:assign|assigned)\s+(\d+)|(\d+)\s+assigned)\s+per\s+arm\s+(?:each|per)\s+day",
+    re.I,
+)
+_REVIEW_DAYS_RE = re.compile(
+    r"Allow\s+(\w+)\s+(?:more\s+)?days?\s+after\s+delivery", re.I
+)
 _TARGET_MONTH_DAY_RE = re.compile(
-    r"\b(?:by|before)\s+(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})\b",
+    r"(?:\b(?:by|before|is\s+on)\s+(?:the\s+)?|\bthe\s+)"
+    r"(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})"
+    r"(?:\s+result\s+deadline|\s+readout|\s+review)?\b",
     re.I,
 )
 _TARGET_ISO_RE = re.compile(r"\b(?:by|before)\s+(\d{4}-\d{2}-\d{2})\b", re.I)
+_SLOT_BLOCK_RE = re.compile(
+    r"\b(Standard|Accelerated)\s+costs\s+\$([0-9]+(?:\.[0-9]+)?)\s+total[^.]*\.",
+    re.I,
+)
+_SLOT_NEEDS_RE = re.compile(r"needs\s+(\d+)\s+(?:assigned\s+users\s+)?per\s+arm", re.I)
+_SLOT_AVAIL_RE = re.compile(r"has\s+(\d+)\s+(?:approved\s+unique\s+users|available)\s+per\s+arm", re.I)
+_SLOT_DAILY_RE = re.compile(r"(?:delivers|can\s+deliver)\s+(\d+)\s+per\s+arm\s+per\s+day", re.I)
 
 _WORD_NUMBERS = {
     "one": 1,
@@ -332,6 +356,7 @@ def evaluate_test_feasibility(
     daily_cap_per_arm: int | None = None
     review_days: int | None = None
     source_limit_id: str | None = None
+    slot_candidates: list[dict[str, object]] = []
     notes: list[str] = []
 
     for lim_id, text in sources:
@@ -345,8 +370,9 @@ def evaluate_test_feasibility(
                     break
         m_fee = _SETUP_FEE_RE.search(text)
         if m_fee:
-            fee_str = m_fee.group(1) or m_fee.group(2)
-            setup_fee = float(fee_str)
+            fee_str = next((g for g in m_fee.groups() if g is not None), None)
+            if fee_str is not None:
+                setup_fee = float(fee_str)
             if lim_id:
                 source_limit_id = lim_id
         elif _NO_SETUP_RE.search(text):
@@ -357,17 +383,119 @@ def evaluate_test_feasibility(
             start_date_str = m_beg.group(1)
             if lim_id:
                 source_limit_id = lim_id
+        m_smd = _START_MONTH_DAY_RE.search(text)
+        if m_smd and start_date_str is None:
+            year = int(req.as_of[:4])
+            dt = datetime.strptime(f"{m_smd.group(1)} {m_smd.group(2)} {year}", "%B %d %Y").date()
+            start_date_str = dt.isoformat()
+            if lim_id:
+                source_limit_id = lim_id
+
         m_req = _TAKES_UNIQUE_RE.search(text)
         if m_req and required_per_arm is None:
             required_per_arm = int(m_req.group(1))
         m_cap = _DAILY_CAP_RE.search(text)
         if m_cap and daily_cap_per_arm is None:
-            daily_cap_per_arm = int(m_cap.group(1))
+            cap_str = next((g for g in m_cap.groups() if g is not None), None)
+            if cap_str is not None:
+                daily_cap_per_arm = int(cap_str)
         m_rev = _REVIEW_DAYS_RE.search(text)
         if m_rev and review_days is None:
             review_days = _parse_word_or_int(m_rev.group(1))
 
+        # Parse named mutually-exclusive slots (e.g., Standard vs Accelerated)
+        for sm in _SLOT_BLOCK_RE.finditer(text):
+            sent = sm.group(0)
+            slot_name = sm.group(1).capitalize()
+            slot_cost = float(sm.group(2))
+            m_n = _SLOT_NEEDS_RE.search(sent)
+            m_a = _SLOT_AVAIL_RE.search(sent)
+            m_d = _SLOT_DAILY_RE.search(sent)
+            if m_n and m_a and m_d:
+                slot_candidates.append(
+                    {
+                        "name": slot_name,
+                        "cost_usd": slot_cost,
+                        "needs_per_arm": int(m_n.group(1)),
+                        "available_per_arm": int(m_a.group(1)),
+                        "daily_per_arm": int(m_d.group(1)),
+                        "limit_id": lim_id,
+                    }
+                )
+                if lim_id:
+                    source_limit_id = lim_id
+
     target_deadline = _parse_target_date(req.question, req.as_of)
+
+    # Dual-slot evaluation path (e.g., Standard vs Accelerated in case_433 / case_459)
+    if slot_candidates:
+        base_start = date.fromisoformat(start_date_str or req.as_of)
+        evals: list[dict[str, object]] = []
+        for sc in slot_candidates:
+            needs = int(sc["needs_per_arm"])  # type: ignore[arg-type]
+            avail = int(sc["available_per_arm"])  # type: ignore[arg-type]
+            daily = int(sc["daily_per_arm"])  # type: ignore[arg-type]
+            cost = float(sc["cost_usd"])  # type: ignore[arg-type]
+            inv_ok = avail >= needs
+            bud_ok = unallocated_budget_usd + 1e-9 >= cost
+            del_days = math.ceil(needs / daily) if daily > 0 else None
+            res_date_iso = (
+                (base_start + timedelta(days=(del_days or 0) + (review_days or 0))).isoformat()
+                if del_days is not None
+                else None
+            )
+            dl_ok = (res_date_iso <= target_deadline) if (res_date_iso and target_deadline) else None
+            evals.append(
+                {
+                    "name": sc["name"],
+                    "estimated_cost_usd": cost,
+                    "needs_per_arm": needs,
+                    "available_per_arm": avail,
+                    "daily_per_arm": daily,
+                    "inventory_ok": inv_ok,
+                    "fits_budget": bud_ok,
+                    "delivery_days": del_days,
+                    "review_days": review_days or 0,
+                    "estimated_result_date": res_date_iso,
+                    "fits_deadline": dl_ok,
+                    "feasible_all": bool(inv_ok and bud_ok and (dl_ok is not False)),
+                }
+            )
+            notes.append(
+                f"{sc['name']} slot: ${cost:g}, needs {needs}/arm (avail {avail}), "
+                f"{del_days}d+{review_days or 0}d -> {res_date_iso} "
+                f"(inv={'OK' if inv_ok else 'SHORT'}, budget={'OK' if bud_ok else 'NO'}, deadline={'OK' if dl_ok else 'MISS'})."
+            )
+
+        passing = [e for e in evals if e["feasible_all"]]
+        if passing:
+            # Prefer largest sample size if multiple slots pass
+            chosen = max(passing, key=lambda e: (int(e["needs_per_arm"]), -float(e["estimated_cost_usd"])))
+            selected_name: str | None = str(chosen["name"])
+        else:
+            # Pick inventory-feasible slot (or first) so cost/deadline mismatch is explicitly reported
+            inv_ok_list = [e for e in evals if e["inventory_ok"]]
+            chosen = inv_ok_list[0] if inv_ok_list else evals[0]
+            selected_name = None
+
+        return TestFeasibility(
+            setup_fee_usd=0.0,
+            estimated_cost_usd=float(chosen["estimated_cost_usd"]),  # type: ignore[arg-type]
+            available_for_test_usd=round(unallocated_budget_usd, 2),
+            fits_budget=bool(chosen["fits_budget"]),
+            start_date=base_start.isoformat(),
+            required_per_arm=int(chosen["needs_per_arm"]),  # type: ignore[arg-type]
+            daily_capacity_per_arm=int(chosen["daily_per_arm"]),  # type: ignore[arg-type]
+            delivery_days=int(chosen["delivery_days"]),  # type: ignore[arg-type]
+            review_days=review_days or 0,
+            estimated_result_date=str(chosen["estimated_result_date"]),
+            target_deadline=target_deadline,
+            fits_deadline=chosen["fits_deadline"],  # type: ignore[arg-type]
+            selected_slot_name=selected_name,
+            slot_evaluations=evals,
+            source_limit_id=source_limit_id,
+            notes=notes,
+        )
 
     if arm_cost is None and required_per_arm is None and target_deadline is None:
         return None

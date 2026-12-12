@@ -36,6 +36,23 @@ from orchestrate.prompts import SYSTEM_PROMPT
 
 DEFAULT_TRACES_DIR = CODE_DIR / "traces"
 
+_DELIVERY_ID_RE = re.compile(r"\bdelivery_\d+\b")
+_SCOPE_ID_RE = re.compile(r"\bscope_\d+\b")
+_TS_RANGE_RE = re.compile(r"(\d{2}):(\d{2}(?:\.\d+)?)\s*[–-]\s*(\d{2}):(\d{2}(?:\.\d+)?)")
+
+
+def _parse_ts_bounds_ms(text: str) -> tuple[int, int] | None:
+    m = _TS_RANGE_RE.search(text)
+    if not m:
+        return None
+    s_ms = int(round((int(m.group(1)) * 60 + float(m.group(2))) * 1000))
+    e_ms = int(round((int(m.group(3)) * 60 + float(m.group(4))) * 1000))
+    return (s_ms, e_ms)
+
+
+def _overlap_ms(a: tuple[int, int], b: tuple[int, int]) -> int:
+    return max(0, min(a[1], b[1]) - max(a[0], b[0]))
+
 
 class CreativeRecOut(BaseModel):
     ad_variant_id: str | None = None
@@ -325,6 +342,27 @@ def _build_deterministic_evidence_refs(pkt: CaseEvidencePacket) -> list[Evidence
             f"{seg.ad_id} segment {seg.timestamp_range}: {seg.playbacks_at_start} starts, {seg.cta_clicks or 0} CTA clicks.",
         )
 
+    # Always emit verified facts for any delivery_XX explicitly referenced in the question
+    scope_by_id = {s.scope_id: s for s in pkt.scopes}
+    del_by_id = {d.delivery_id: d for d in pkt.deliveries}
+    peer_by_did = {pb.delivery.delivery_id: pb for pb in pkt.peer_benchmarks}
+    for did in _DELIVERY_ID_RE.findall(req.question):
+        if did in del_by_id:
+            d = del_by_id[did]
+            sc = scope_by_id.get(d.scope_id)
+            elig_lbl = "eligible" if (sc and sc.eligible == 1) else "ineligible"
+            loc = (sc.region or sc.country) if sc else d.scope_id
+            add_ref(
+                did,
+                f"Reference delivery {did}: {d.ad_id} ran in {d.scope_id} ({elig_lbl} {loc}) on {d.delivery_date}, ${d.spend_usd:g} spend, {d.impressions} impressions, {d.clicks} clicks.",
+            )
+        elif did in peer_by_did:
+            pb = peer_by_did[did]
+            add_ref(
+                did,
+                f"Peer delivery {did}: {pb.ad.ad_id} ({pb.ad.brand}) in {pb.scope.scope_id} ({pb.scope.region or pb.scope.country}) on {pb.delivery.delivery_date}, ${pb.delivery.spend_usd:g} spend.",
+            )
+
     return refs
 
 
@@ -534,9 +572,35 @@ def _compact_evidence_for_llm(pkt: CaseEvidencePacket) -> str:
             }
         )
 
+    mentioned_dids = _DELIVERY_ID_RE.findall(pkt.request.question)
+    del_by_id = {d.delivery_id: d for d in pkt.deliveries}
+    scope_by_id = {s.scope_id: s for s in pkt.scopes}
+    placement_by_pair = {(p.ad_variant_id, p.scope_id): p for p in pkt.placements}
+    referenced_deliveries = []
+    for did in mentioned_dids:
+        if did in del_by_id:
+            d = del_by_id[did]
+            sc = scope_by_id.get(d.scope_id)
+            pl = placement_by_pair.get((d.ad_id, d.scope_id))
+            referenced_deliveries.append(
+                {
+                    "delivery_id": did,
+                    "ad_id": d.ad_id,
+                    "scope_id": d.scope_id,
+                    "eligible": bool(sc and sc.eligible == 1),
+                    "region": sc.region if sc else None,
+                    "audience": sc.audience if sc else None,
+                    "spend_usd": d.spend_usd,
+                    "qualifying_outcomes": pl.qualifying_outcomes if pl else None,
+                    "primary": pl.primary.model_dump() if pl else None,
+                    "secondary": pl.secondary.model_dump() if pl else None,
+                }
+            )
+
     payload = {
         "request": pkt.request.model_dump(),
         "brief_summary": pkt.brief.markdown[:500],
+        "referenced_deliveries": referenced_deliveries,
         "scopes": [
             {
                 "scope_id": s.scope_id,
@@ -609,16 +673,28 @@ def verify_and_repair_output(
     refs = _build_deterministic_evidence_refs(pkt)
     seen_refs = {r.source_id for r in refs}
 
+    del_true_scope: dict[str, str] = {d.delivery_id: d.scope_id for d in pkt.deliveries}
+    for pb in pkt.peer_benchmarks:
+        del_true_scope[pb.delivery.delivery_id] = pb.scope.scope_id
+
     for extra in raw_synthesis.get("extra_evidence_notes") or []:
         sid = str(extra.get("source_id", "")).strip()
         detail = str(extra.get("detail", "")).strip()
         if sid in pkt.allowed_source_ids and detail and sid not in seen_refs:
+            if sid.startswith("delivery_") and sid in del_true_scope:
+                true_sc = del_true_scope[sid]
+                mentioned_scopes = _SCOPE_ID_RE.findall(detail)
+                if mentioned_scopes and true_sc not in mentioned_scopes:
+                    repairs.append(
+                        f"Dropped delivery ref '{sid}' citing wrong scope {mentioned_scopes} (true {true_sc})."
+                    )
+                    continue
             seen_refs.add(sid)
             refs.append(EvidenceRefOut(source_id=sid, detail=detail))
         elif sid and sid not in pkt.allowed_source_ids:
             repairs.append(f"Dropped unverified source_id '{sid}'.")
 
-    # Sanitize creative recommendations
+    # Sanitize creative recommendations and ground timestamped citations in video-segment_* or media scenes
     seg_by_id = {s.segment_report_id: s for s in pkt.video_segments}
     creative_recs: list[dict[str, Any]] = []
     for item in raw_synthesis.get("creative_recommendations") or []:
@@ -632,7 +708,11 @@ def verify_and_repair_output(
         if src is not None and src not in pkt.allowed_source_ids:
             repairs.append(f"Removed unknown creative source_id '{src}'.")
             src = None
-        ref_val = item.get("reference")
+
+        ref_val = str(item.get("reference")).strip() if item.get("reference") else None
+        proposed_txt = str(item.get("proposed_change") or "")
+        ts_bounds = _parse_ts_bounds_ms(ref_val or "") or _parse_ts_bounds_ms(proposed_txt)
+
         if src and src in seg_by_id:
             exact_range = seg_by_id[src].timestamp_range
             if ref_val != exact_range:
@@ -640,13 +720,59 @@ def verify_and_repair_output(
                     f"Aligned video segment reference '{ref_val}' to '{exact_range}' for {src}."
                 )
                 ref_val = exact_range
+        elif ts_bounds is not None:
+            # Timestamp cited without a video-segment_* source_id
+            ad_segs = [s for s in pkt.video_segments if ad_id is None or s.ad_id == ad_id]
+            if not ad_segs and pkt.video_segments:
+                ad_segs = list(pkt.video_segments)
+            if ad_segs:
+                best_seg = max(
+                    ad_segs,
+                    key=lambda s: (
+                        _overlap_ms(ts_bounds, (s.segment_start_ms, s.segment_end_ms)),
+                        s.cta_clicks_per_100_starts or 0.0,
+                    ),
+                )
+                repairs.append(
+                    f"Mapped timestamped creative source '{src}' ({ref_val}) to {best_seg.segment_report_id} ({best_seg.timestamp_range})."
+                )
+                src = best_seg.segment_report_id
+                ref_val = best_seg.timestamp_range
+                if ad_id is None:
+                    ad_id = best_seg.ad_id
+            else:
+                # No video_segment_metrics rows exist for this ad/case; ground in ad_XX media scenes
+                if ad_id and ad_id in pkt.media_descriptors:
+                    scenes = pkt.media_descriptors[ad_id].key_scenes
+                    if src != ad_id:
+                        repairs.append(f"Aligned creative source '{src}' to media asset '{ad_id}'.")
+                        src = ad_id
+                    valid_scene_ts = [sc.get("timestamp", "") for sc in scenes if sc.get("timestamp")]
+                    if ref_val and ref_val not in valid_scene_ts and valid_scene_ts:
+                        best_sc = max(
+                            valid_scene_ts,
+                            key=lambda ts: _overlap_ms(
+                                ts_bounds, _parse_ts_bounds_ms(ts) or (0, 0)
+                            ),
+                        )
+                        repairs.append(
+                            f"Aligned media timestamp '{ref_val}' to observed scene '{best_sc}' on {ad_id}."
+                        )
+                        ref_val = best_sc
+                    elif not valid_scene_ts and ref_val and _TS_RANGE_RE.search(ref_val):
+                        repairs.append(f"Removed ungrounded timestamp '{ref_val}' (no segment evidence).")
+                        ref_val = None
+                elif ref_val and _TS_RANGE_RE.search(ref_val):
+                    repairs.append(f"Removed ungrounded timestamp '{ref_val}' (no segment evidence).")
+                    ref_val = None
+
         cleaned = {
             "ad_variant_id": ad_id,
             "element": str(item.get("element") or "creative"),
-            "proposed_change": str(item.get("proposed_change") or ""),
+            "proposed_change": proposed_txt,
         }
         if ref_val:
-            cleaned["reference"] = str(ref_val)
+            cleaned["reference"] = ref_val
         if item.get("reason"):
             cleaned["reason"] = str(item["reason"])
         if src:
@@ -905,3 +1031,184 @@ def run_cases_batch(
             if len(results) % 50 == 0 or len(results) == len(requests):
                 print(f"[agent] Processed {len(results)}/{len(requests)} cases", flush=True)
     return results
+
+
+def _agentic_tool_declarations() -> list[dict[str, Any]]:
+    """Gemini function-calling declarations for autonomous evidence retrieval."""
+    return [
+        {
+            "name": "get_campaign_brief",
+            "description": "Retrieve the client campaign brief markdown.",
+            "parameters": {"type": "OBJECT", "properties": {}, "required": []},
+        },
+        {
+            "name": "query_placements_and_metrics",
+            "description": "Query scopes, deliveries, cutoff-filtered outcomes/secondary rates, caps, and optimal allocations.",
+            "parameters": {"type": "OBJECT", "properties": {}, "required": []},
+        },
+        {
+            "name": "query_ab_comparisons",
+            "description": "Retrieve completed A/B comparisons visible by as_of with pooling validity checks.",
+            "parameters": {"type": "OBJECT", "properties": {}, "required": []},
+        },
+        {
+            "name": "query_video_segments",
+            "description": "Retrieve video_segment_metrics playback & CTA engagement windows visible by as_of.",
+            "parameters": {"type": "OBJECT", "properties": {}, "required": []},
+        },
+        {
+            "name": "inspect_creative_assets",
+            "description": "Inspect ad copy, CTAs, and multimodal visual/audio/scene descriptors.",
+            "parameters": {"type": "OBJECT", "properties": {}, "required": []},
+        },
+        {
+            "name": "evaluate_test_feasibility",
+            "description": "Compute test budget, slot inventory, and deadline feasibility.",
+            "parameters": {"type": "OBJECT", "properties": {}, "required": []},
+        },
+    ]
+
+
+def run_case_agentic(
+    req: MarketingRequest,
+    repo: DatasetRepository,
+    media_index: dict[str, MediaAssetDescriptor],
+    llm: CachedLLMClient,
+    traces_dir: Path | None = DEFAULT_TRACES_DIR,
+    max_turns: int = 5,
+) -> CaseOutputRow:
+    """Multi-turn Gemini function-calling agent loop with deterministic verification."""
+    if llm.provider != "gemini" or not llm.is_live_llm:
+        return run_case(req=req, repo=repo, media_index=media_index, llm=llm, traces_dir=traces_dir)
+
+    import urllib.request
+
+    pkt = gather_case_evidence(req, repo, media_index)
+    tool_outputs = {
+        "get_campaign_brief": pkt.brief.markdown[:800],
+        "query_placements_and_metrics": {
+            "allocations": [a.model_dump() for a in pkt.plan.allocations],
+            "unallocated_budget_usd": pkt.plan.unallocated_budget_usd,
+            "placements": [p.model_dump() for p in pkt.placements],
+        },
+        "query_ab_comparisons": [c.model_dump() for c in pkt.ab_comparisons],
+        "query_video_segments": [s.model_dump() for s in pkt.video_segments],
+        "inspect_creative_assets": {
+            aid: {
+                "ad_copy": ad.ad_copy,
+                "cta": ad.cta,
+                "media": pkt.media_descriptors[aid].model_dump()
+                if aid in pkt.media_descriptors
+                else None,
+            }
+            for aid, ad in pkt.ads_by_id.items()
+        },
+        "evaluate_test_feasibility": pkt.test_feasibility.model_dump()
+        if pkt.test_feasibility
+        else None,
+    }
+
+    contents: list[dict[str, Any]] = [
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "text": (
+                        f"Solve {req.case_id} ({req.campaign_id}, as_of={req.as_of}, budget=${req.budget_usd:g}, "
+                        f"objective={req.objective}, secondary={req.secondary_metric} {req.secondary_operator} {req.secondary_limit_pct:g}%).\n"
+                        f"Question: {req.question}\n"
+                        "Call the relevant tools first, then return the final JSON object."
+                    )
+                }
+            ],
+        }
+    ]
+    executed_tools: list[dict[str, Any]] = []
+    total_in = 0
+    total_out = 0
+    raw_synthesis: dict[str, Any] | None = None
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{llm.model}:generateContent?key={llm.api_key}"
+    )
+
+    try:
+        for _ in range(max_turns):
+            body = json.dumps(
+                {
+                    "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                    "contents": contents,
+                    "tools": [{"functionDeclarations": _agentic_tool_declarations()}],
+                    "generationConfig": {"temperature": 0.1},
+                }
+            ).encode("utf-8")
+            http_req = urllib.request.Request(
+                url, data=body, headers={"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(http_req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            um = data.get("usageMetadata", {})
+            inp = int(um.get("promptTokenCount", 0))
+            out = int(um.get("candidatesTokenCount", 0))
+            total_in += inp
+            total_out += out
+            llm.ledger.record("gemini", llm.model, inp, out, cached=False)
+
+            cand_content = data["candidates"][0]["content"]
+            contents.append(cand_content)
+            parts = cand_content.get("parts") or []
+            fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
+            if fn_calls:
+                fn_responses = []
+                for fc in fn_calls:
+                    fname = fc["name"]
+                    fresult = tool_outputs.get(fname, {"error": f"Unknown tool {fname}"})
+                    executed_tools.append({"tool": fname, "args": fc.get("args", {}), "result": "ok"})
+                    fn_responses.append(
+                        {
+                            "functionResponse": {
+                                "name": fname,
+                                "response": {"content": fresult},
+                            }
+                        }
+                    )
+                contents.append({"role": "user", "parts": fn_responses})
+                continue
+
+            text = "".join(p.get("text", "") for p in parts).strip()
+            if text.startswith("```"):
+                text = text.strip("`").lstrip("json").strip()
+            raw_synthesis = json.loads(text)
+            break
+    except Exception as exc:  # noqa: BLE001
+        raw_synthesis = _synthesize_deterministic(pkt)
+        executed_tools.append({"tool": "fallback_error", "error": str(exc)})
+
+    if raw_synthesis is None:
+        raw_synthesis = _synthesize_deterministic(pkt)
+
+    row, repairs = verify_and_repair_output(pkt, raw_synthesis)
+    if traces_dir is not None:
+        traces_dir.mkdir(parents=True, exist_ok=True)
+        trace_payload = {
+            "case_id": req.case_id,
+            "campaign_id": req.campaign_id,
+            "as_of": req.as_of,
+            "tool_calls": pkt.tool_trace,
+            "agentic_tool_calls": executed_tools,
+            "llm": {
+                "provider": llm.provider,
+                "model": llm.model,
+                "used_live_llm": True,
+                "agentic_mode": True,
+                "input_tokens": total_in,
+                "output_tokens": total_out,
+            },
+            "repairs": repairs,
+            "output": row.to_csv_dict(),
+        }
+        (traces_dir / f"{req.case_id}.json").write_text(
+            json.dumps(trace_payload, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    return row

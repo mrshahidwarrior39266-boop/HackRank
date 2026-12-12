@@ -233,6 +233,8 @@ class TestFeasibility(BaseModel):
     estimated_result_date: str | None = None
     target_deadline: str | None = None
     fits_deadline: bool | None = None
+    selected_slot_name: str | None = None
+    slot_evaluations: list[dict[str, object]] = Field(default_factory=list)
     source_limit_id: str | None = None
     notes: list[str] = Field(default_factory=list)
 

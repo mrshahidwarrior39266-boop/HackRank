@@ -11,7 +11,7 @@ CODE_DIR = Path(__file__).resolve().parent
 if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
-from orchestrate.agent import DEFAULT_TRACES_DIR, CaseOutputRow, run_cases_batch
+from orchestrate.agent import DEFAULT_TRACES_DIR, CaseOutputRow, run_case_agentic, run_cases_batch
 from orchestrate.config import REPO_ROOT
 from orchestrate.db import DatasetRepository
 from orchestrate.llm_client import DEFAULT_USAGE_LEDGER_PATH, CachedLLMClient
@@ -100,6 +100,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Minimum seconds between live API calls (defaults to 4.2s for Gemini free tier).",
     )
+    parser.add_argument(
+        "--agentic",
+        action="store_true",
+        help="Use multi-turn Gemini function-calling tool loop per case (higher call count).",
+    )
     args = parser.parse_args(argv)
 
     repo = DatasetRepository()
@@ -117,14 +122,26 @@ def main(argv: list[str] | None = None) -> int:
         ledger=llm.ledger,
     )
 
-    results = run_cases_batch(
-        requests=requests,
-        repo=repo,
-        media_index=media_index,
-        llm=llm,
-        batch_size=args.batch_size,
-        traces_dir=args.traces_dir,
-    )
+    if args.agentic:
+        results = [
+            run_case_agentic(
+                req=r,
+                repo=repo,
+                media_index=media_index,
+                llm=llm,
+                traces_dir=args.traces_dir,
+            )
+            for r in requests
+        ]
+    else:
+        results = run_cases_batch(
+            requests=requests,
+            repo=repo,
+            media_index=media_index,
+            llm=llm,
+            batch_size=args.batch_size,
+            traces_dir=args.traces_dir,
+        )
 
     out_path = args.output
     if out_path is None:
