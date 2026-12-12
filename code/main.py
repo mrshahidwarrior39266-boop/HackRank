@@ -11,7 +11,7 @@ CODE_DIR = Path(__file__).resolve().parent
 if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
-from orchestrate.agent import DEFAULT_TRACES_DIR, CaseOutputRow, run_case
+from orchestrate.agent import DEFAULT_TRACES_DIR, CaseOutputRow, run_cases_batch
 from orchestrate.config import REPO_ROOT
 from orchestrate.db import DatasetRepository
 from orchestrate.llm_client import DEFAULT_USAGE_LEDGER_PATH, CachedLLMClient
@@ -88,6 +88,18 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_USAGE_LEDGER_PATH,
         help="Path to write JSON usage ledger.",
     )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=5,
+        help="Cases per LLM batch call when a live API key is configured (default: 5).",
+    )
+    parser.add_argument(
+        "--min-interval",
+        type=float,
+        default=None,
+        help="Minimum seconds between live API calls (defaults to 4.2s for Gemini free tier).",
+    )
     args = parser.parse_args(argv)
 
     repo = DatasetRepository()
@@ -96,20 +108,19 @@ def main(argv: list[str] | None = None) -> int:
         requests = requests[: args.limit]
 
     media_index = build_media_index(repo=repo, enrich_with_llm=args.enrich_media)
-    llm = CachedLLMClient(provider=args.provider, model=args.model)
+    llm = CachedLLMClient(
+        provider=args.provider, model=args.model, min_interval_sec=args.min_interval
+    )
     llm.ledger.requests_count = len(requests)
 
-    results: list[CaseOutputRow] = []
-    for req in requests:
-        results.append(
-            run_case(
-                req=req,
-                repo=repo,
-                media_index=media_index,
-                llm=llm,
-                traces_dir=args.traces_dir,
-            )
-        )
+    results = run_cases_batch(
+        requests=requests,
+        repo=repo,
+        media_index=media_index,
+        llm=llm,
+        batch_size=args.batch_size,
+        traces_dir=args.traces_dir,
+    )
 
     out_path = args.output
     if out_path is None:

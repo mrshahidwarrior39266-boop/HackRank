@@ -13,10 +13,26 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from orchestrate.config import CODE_DIR
+from orchestrate.config import CODE_DIR, REPO_ROOT
 
 DEFAULT_LLM_CACHE_DB = CODE_DIR / ".cache" / "llm_cache.sqlite"
 DEFAULT_USAGE_LEDGER_PATH = CODE_DIR / "evaluation" / "usage_ledger.json"
+
+
+def load_dotenv_files() -> None:
+    """Load key=value pairs from repo-root .env or code/.env without overwriting existing env vars."""
+    for env_path in (REPO_ROOT / ".env", CODE_DIR / ".env"):
+        if not env_path.exists():
+            continue
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and val and not os.getenv(key):
+                os.environ[key] = val
 
 # Standard public per-1M token pricing (USD); free-tier keys still record nominal/zero tier cleanly
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
@@ -118,6 +134,7 @@ def resolve_free_provider(
     provider: str = "auto", model: str | None = None
 ) -> tuple[str, str, str | None, str | None]:
     """Resolve provider, model, api_key, and optional base_url favoring free-tier APIs."""
+    load_dotenv_files()
     if provider == "deterministic":
         return "deterministic", "deterministic-engine", None, None
 
@@ -160,13 +177,20 @@ class CachedLLMClient:
         provider: str = "auto",
         model: str | None = None,
         cache_db: Path = DEFAULT_LLM_CACHE_DB,
-        min_interval_sec: float = 0.25,
+        min_interval_sec: float | None = None,
     ) -> None:
         self.provider, self.model, self.api_key, self.base_url = resolve_free_provider(
             provider, model
         )
         self.cache_db = cache_db
-        self.min_interval_sec = min_interval_sec
+        if min_interval_sec is not None:
+            self.min_interval_sec = min_interval_sec
+        elif self.provider == "gemini":
+            self.min_interval_sec = 4.2
+        elif self.provider == "deterministic":
+            self.min_interval_sec = 0.0
+        else:
+            self.min_interval_sec = 1.0
         self._last_call_ts = 0.0
         self.ledger = UsageLedger(mode=self.provider)
         if self.provider != "deterministic":
@@ -251,9 +275,17 @@ class CachedLLMClient:
                     res.provider, res.model, res.input_tokens, res.output_tokens, cached=False
                 )
                 return res
+            except urllib.error.HTTPError as exc:
+                last_err = exc
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                wait_s = float(retry_after) if (retry_after and retry_after.isdigit()) else min(60.0, (2.0**attempt) * 2.5)
+                if exc.code in (429, 500, 502, 503, 504):
+                    time.sleep(wait_s)
+                else:
+                    raise
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
-                time.sleep(min(30.0, (2.0**attempt) * 1.25))
+                time.sleep(min(60.0, (2.0**attempt) * 2.0))
         raise RuntimeError(f"LLM call failed after {max_retries} retries: {last_err}")
 
     def _call_gemini(self, system_prompt: str, user_prompt: str) -> LLMResult:

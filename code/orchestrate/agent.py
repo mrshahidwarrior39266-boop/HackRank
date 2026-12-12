@@ -733,3 +733,102 @@ def run_case(
         )
 
     return row
+
+
+def run_cases_batch(
+    requests: list[MarketingRequest],
+    repo: DatasetRepository,
+    media_index: dict[str, MediaAssetDescriptor],
+    llm: CachedLLMClient,
+    batch_size: int = 5,
+    traces_dir: Path | None = DEFAULT_TRACES_DIR,
+) -> list[CaseOutputRow]:
+    """Process requests in batches (for token & RPM efficiency) with per-case fallback."""
+    if not llm.is_live_llm or batch_size <= 1:
+        return [
+            run_case(req=r, repo=repo, media_index=media_index, llm=llm, traces_dir=traces_dir)
+            for r in requests
+        ]
+
+    results: list[CaseOutputRow] = []
+    for i in range(0, len(requests), batch_size):
+        chunk = requests[i : i + batch_size]
+        packets = [gather_case_evidence(r, repo, media_index) for r in chunk]
+        batch_items = [
+            f"CASE {pkt.request.case_id}:\n{_compact_evidence_for_llm(pkt)}"
+            for pkt in packets
+        ]
+        batch_prompt = (
+            "Process EACH case below independently using only its own EVIDENCE_PACKET. "
+            "Return ONLY a JSON object mapping each case_id to its structured response object "
+            "(matching the schema with keys creative_recommendations, comparisons, extra_evidence_notes, rationale).\n\n"
+            + "\n\n".join(batch_items)
+        )
+
+        parsed_map: dict[str, dict[str, Any]] = {}
+        batch_meta: dict[str, Any] = {
+            "provider": llm.provider,
+            "model": llm.model,
+            "batch_size": len(chunk),
+        }
+        try:
+            res = llm.generate_json(SYSTEM_PROMPT, batch_prompt)
+            raw_obj = json.loads(res.text)
+            if isinstance(raw_obj, dict):
+                parsed_map = {str(k): v for k, v in raw_obj.items() if isinstance(v, dict)}
+            batch_meta.update(
+                {
+                    "used_live_llm": True,
+                    "batch_input_tokens": res.input_tokens,
+                    "batch_output_tokens": res.output_tokens,
+                    "cached": res.cached,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            batch_meta["batch_error"] = str(exc)
+
+        for pkt in packets:
+            cid = pkt.request.case_id
+            case_llm_meta = dict(batch_meta)
+            raw_syn = parsed_map.get(cid)
+            if raw_syn is None:
+                try:
+                    if "batch_error" not in batch_meta:
+                        res1 = llm.generate_json(
+                            SYSTEM_PROMPT, f"EVIDENCE_PACKET:\n{_compact_evidence_for_llm(pkt)}"
+                        )
+                        raw_syn = json.loads(res1.text)
+                        case_llm_meta = {
+                            "provider": llm.provider,
+                            "model": llm.model,
+                            "used_live_llm": True,
+                            "input_tokens": res1.input_tokens,
+                            "output_tokens": res1.output_tokens,
+                            "cached": res1.cached,
+                        }
+                    else:
+                        raw_syn = _synthesize_deterministic(pkt)
+                        case_llm_meta["used_live_llm"] = False
+                except Exception as exc1:  # noqa: BLE001
+                    raw_syn = _synthesize_deterministic(pkt)
+                    case_llm_meta["used_live_llm"] = False
+                    case_llm_meta["fallback_error"] = str(exc1)
+
+            row, repairs = verify_and_repair_output(pkt, raw_syn)
+            if traces_dir is not None:
+                traces_dir.mkdir(parents=True, exist_ok=True)
+                trace_payload = {
+                    "case_id": cid,
+                    "campaign_id": pkt.request.campaign_id,
+                    "as_of": pkt.request.as_of,
+                    "tool_calls": pkt.tool_trace,
+                    "llm": case_llm_meta,
+                    "repairs": repairs,
+                    "output": row.to_csv_dict(),
+                }
+                (traces_dir / f"{cid}.json").write_text(
+                    json.dumps(trace_payload, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            results.append(row)
+    return results
