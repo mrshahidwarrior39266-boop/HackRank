@@ -144,6 +144,7 @@ class PlacementEvaluation(BaseModel):
     outcome_report_ids: list[str] = Field(default_factory=list)
     secondary_report_ids: list[str] = Field(default_factory=list)
     is_reservation_alternative: bool = False
+    is_complete_block_alternative: bool = False
     signed_contribution_per_order: float | None = None
     projected_outcomes: int | None = None
     projected_net_value: float | None = None
@@ -160,3 +161,131 @@ class AllocationPlan(BaseModel):
     allocations: list[AllocationItem] = Field(default_factory=list)
     unallocated_budget_usd: float | int
     placements: list[PlacementEvaluation] = Field(default_factory=list)
+
+
+class ABTestRow(BaseModel):
+    comparison_id: str
+    arm_id: str
+    delivery_id: str
+    assignment_method: str
+    changed_element: str
+    held_fixed: str
+    reported_on: str
+
+
+class ABArmDeliverySummary(BaseModel):
+    delivery_id: str
+    ad_id: str
+    scope_id: str
+    spend_usd: float
+    qualifying_outcomes: int | None
+    primary_value: float | int | None
+    primary_status: MetricStatus
+    secondary_value: float | None
+    secondary_numerator: int | None = None
+    secondary_denominator: int | None = None
+    secondary_status: MetricStatus
+    meets_limit: bool | None = None
+    outcome_report_id: str | None = None
+    secondary_report_id: str | None = None
+    settles_on: str | None = None
+
+
+class ABArmSummary(BaseModel):
+    arm_id: str
+    delivery_ids: list[str]
+    ad_ids: list[str]
+    scope_ids: list[str]
+    assignment_methods: list[str]
+    changed_element: str
+    held_fixed: str
+    pooling_valid: bool
+    pooling_note: str
+    deliveries: list[ABArmDeliverySummary]
+    pooled_spend_usd: float
+    pooled_qualifying_outcomes: int | None
+    pooled_primary_value: float | int | None
+    pooled_primary_status: MetricStatus
+    pooled_secondary_value: float | None
+    pooled_secondary_numerator: int | None = None
+    pooled_secondary_denominator: int | None = None
+    pooled_secondary_status: MetricStatus
+    pooled_meets_limit: bool | None = None
+
+
+class ABComparisonSummary(BaseModel):
+    comparison_id: str
+    reported_on: str
+    arms: list[ABArmSummary]
+
+
+class TestFeasibility(BaseModel):
+    arm_cost_usd: float | None = None
+    setup_fee_usd: float = 0.0
+    estimated_cost_usd: float | None = None
+    available_for_test_usd: float
+    fits_budget: bool | None = None
+    start_date: str | None = None
+    required_per_arm: int | None = None
+    daily_capacity_per_arm: int | None = None
+    delivery_days: int | None = None
+    review_days: int | None = None
+    estimated_result_date: str | None = None
+    target_deadline: str | None = None
+    fits_deadline: bool | None = None
+    source_limit_id: str | None = None
+    notes: list[str] = Field(default_factory=list)
+
+
+class VideoSegmentMetric(BaseModel):
+    segment_report_id: str
+    delivery_id: str
+    ad_id: str
+    scope_id: str
+    segment_start_ms: int
+    segment_end_ms: int
+    timestamp_range: str
+    playbacks_at_start: int
+    playbacks_at_end: int
+    completion_rate_pct: float | None
+    cta_clicks: int | None = None
+    cta_clicks_per_100_starts: float | None = None
+    reported_on: str
+
+
+class PeerDeliveryBenchmark(BaseModel):
+    ad: AdRecord
+    scope: CaseScope
+    delivery: DeliveryRow
+    outcome_event: str | None = None
+    qualifying_outcomes: int | None = None
+    measurement_definition: str | None = None
+    cost_per_outcome: float | None = None
+    outcome_status: MetricStatus = "unavailable"
+    secondary_metric: str | None = None
+    secondary_value: float | None = None
+    secondary_window_days: int | None = None
+    secondary_status: MetricStatus = "unavailable"
+    outcome_report_id: str | None = None
+    secondary_report_id: str | None = None
+    comparable_notes: list[str] = Field(default_factory=list)
+
+
+class MediaAssetDescriptor(BaseModel):
+    media_path: str
+    media_type: Literal["image", "video", "unknown"]
+    sha256: str
+    file_size_bytes: int
+    width: int | None = None
+    height: int | None = None
+    duration_sec: float | None = None
+    ad_ids: list[str] = Field(default_factory=list)
+    brand: str | None = None
+    ad_copy: str | None = None
+    cta: str | None = None
+    visual_summary: str = ""
+    key_scenes: list[dict[str, str]] = Field(default_factory=list)
+    audio_summary: str = ""
+    on_screen_text: list[str] = Field(default_factory=list)
+    enrichment_source: Literal["local_metadata", "gemini_multimodal"] = "local_metadata"
+

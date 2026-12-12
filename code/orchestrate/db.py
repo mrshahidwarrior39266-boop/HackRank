@@ -9,6 +9,7 @@ from pathlib import Path
 
 from orchestrate.config import DatasetPaths
 from orchestrate.models import (
+    ABTestRow,
     AdLimit,
     AdRecord,
     CampaignBrief,
@@ -190,3 +191,103 @@ class DatasetRepository:
             lim = AdLimit(**dict(r))
             active[(lim.scope_id, lim.ad_id)] = lim
         return active
+
+    def get_all_ads(self) -> list[AdRecord]:
+        with self._connect(self.paths.ads_db) as conn:
+            rows = conn.execute("SELECT * FROM ads ORDER BY ad_id").fetchall()
+        return [AdRecord(**dict(r)) for r in rows]
+
+    def get_deliveries_by_ids(self, delivery_ids: list[str], as_of: str) -> dict[str, DeliveryRow]:
+        if not delivery_ids:
+            return {}
+        placeholders = ",".join("?" for _ in delivery_ids)
+        sql = (
+            f"SELECT * FROM delivery_report "
+            f"WHERE delivery_id IN ({placeholders}) AND delivery_date <= ?"
+        )
+        with self._connect(self.paths.delivery_report_db) as conn:
+            rows = conn.execute(sql, [*delivery_ids, as_of]).fetchall()
+        return {r["delivery_id"]: DeliveryRow(**dict(r)) for r in rows}
+
+    def get_scopes_by_ids(self, scope_ids: list[str]) -> dict[str, CaseScope]:
+        if not scope_ids:
+            return {}
+        placeholders = ",".join("?" for _ in scope_ids)
+        sql = f"SELECT * FROM case_scopes WHERE scope_id IN ({placeholders})"
+        with self._connect(self.paths.case_scopes_db) as conn:
+            rows = conn.execute(sql, scope_ids).fetchall()
+        return {r["scope_id"]: CaseScope(**dict(r)) for r in rows}
+
+    def get_ab_tests_for_deliveries(
+        self, delivery_ids: list[str], as_of: str
+    ) -> list[ABTestRow]:
+        if not delivery_ids:
+            return []
+        placeholders = ",".join("?" for _ in delivery_ids)
+        sql = (
+            f"SELECT DISTINCT comparison_id FROM ab_tests "
+            f"WHERE delivery_id IN ({placeholders}) AND reported_on <= ?"
+        )
+        with self._connect(self.paths.ab_tests_db) as conn:
+            cmp_ids = [r["comparison_id"] for r in conn.execute(sql, [*delivery_ids, as_of]).fetchall()]
+            if not cmp_ids:
+                return []
+            cph = ",".join("?" for _ in cmp_ids)
+            rows = conn.execute(
+                f"SELECT * FROM ab_tests WHERE comparison_id IN ({cph}) AND reported_on <= ? "
+                f"ORDER BY comparison_id, arm_id, delivery_id",
+                [*cmp_ids, as_of],
+            ).fetchall()
+        return [ABTestRow(**dict(r)) for r in rows]
+
+    def get_video_segment_rows(
+        self, delivery_ids: list[str], as_of: str
+    ) -> list[dict]:
+        if not delivery_ids:
+            return []
+        placeholders = ",".join("?" for _ in delivery_ids)
+        sql = (
+            f"SELECT * FROM video_segment_metrics "
+            f"WHERE delivery_id IN ({placeholders}) AND reported_on <= ? "
+            f"ORDER BY delivery_id, segment_start_ms, segment_report_id"
+        )
+        with self._connect(self.paths.video_segment_metrics_db) as conn:
+            rows = conn.execute(sql, [*delivery_ids, as_of]).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_peer_deliveries_for_campaign(
+        self, campaign_id: str, as_of: str
+    ) -> list[DeliveryRow]:
+        ads = [a for a in self.get_ads_for_campaign(campaign_id).values() if a.ad_source == "peer"]
+        if not ads:
+            return []
+        ad_ids = [a.ad_id for a in ads]
+        placeholders = ",".join("?" for _ in ad_ids)
+        sql = (
+            f"SELECT * FROM delivery_report "
+            f"WHERE ad_id IN ({placeholders}) AND delivery_date <= ? "
+            f"ORDER BY delivery_id"
+        )
+        with self._connect(self.paths.delivery_report_db) as conn:
+            rows = conn.execute(sql, [*ad_ids, as_of]).fetchall()
+        return [DeliveryRow(**dict(r)) for r in rows]
+
+    def get_all_secondary_for_deliveries(
+        self, delivery_ids: list[str], as_of: str
+    ) -> dict[str, SecondarySnapshot]:
+        """Return latest secondary snapshot (any metric) per delivery_id."""
+        if not delivery_ids:
+            return {}
+        placeholders = ",".join("?" for _ in delivery_ids)
+        sql = (
+            f"SELECT * FROM secondary_reports "
+            f"WHERE delivery_id IN ({placeholders}) AND reported_on <= ? "
+            f"ORDER BY reported_on ASC, report_id ASC"
+        )
+        with self._connect(self.paths.secondary_reports_db) as conn:
+            rows = conn.execute(sql, [*delivery_ids, as_of]).fetchall()
+        latest: dict[str, SecondarySnapshot] = {}
+        for r in rows:
+            snap = SecondarySnapshot(**dict(r))
+            latest[snap.delivery_id] = snap
+        return latest

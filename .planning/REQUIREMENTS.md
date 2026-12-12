@@ -20,10 +20,10 @@ Requirements for the initial submission. Each maps cleanly to a roadmap phase.
 
 ### Creative & A/B Intelligence
 
-- [ ] **MEDIA-01**: System extracts and caches structured creative descriptors for all 88 media assets (60 `.jpg`, 28 `.mp4`) including visual elements, copy/on-screen text, audio cues, and video timestamps
-- [ ] **MEDIA-02**: System maps `video_segment_metrics.sqlite` millisecond windows to video descriptors and supports peer-ad creative/benchmark comparisons where goal, audience, and window are comparable
-- [ ] **AB-01**: System aggregates `ab_tests.sqlite` arms (including multi-delivery pooling), isolates `varied` vs `held_fixed`, and computes arm-level primary/secondary metrics
-- [ ] **AB-02**: System generates feasible future A/B test designs (`status: "proposed"`, `comparison_id: null`, `decision_rule`, plus `estimated_cost_usd`, `available_for_test_usd`, `fits_budget`, `fits_deadline` when requested)
+- [x] **MEDIA-01**: System extracts and caches structured creative descriptors for all 88 media assets (60 `.jpg`, 28 `.mp4`) including visual elements, copy/on-screen text, audio cues, and video timestamps
+- [x] **MEDIA-02**: System maps `video_segment_metrics.sqlite` millisecond windows to video descriptors and supports peer-ad creative/benchmark comparisons where goal, audience, and window are comparable
+- [x] **AB-01**: System aggregates `ab_tests.sqlite` arms (including multi-delivery pooling), isolates `varied` vs `held_fixed`, and computes arm-level primary/secondary metrics
+- [x] **AB-02**: System generates feasible future A/B test designs (`status: "proposed"`, `comparison_id: null`, `decision_rule`, plus `estimated_cost_usd`, `available_for_test_usd`, `fits_budget`, `fits_deadline` when requested)
 
 ### Agent & Output Contract
 
@@ -66,10 +66,10 @@ Deferred / optional enhancements beyond submission requirements.
 | DATA-03 | Phase 1 | Complete |
 | DATA-04 | Phase 1 | Complete |
 | OPT-01 | Phase 1 | Complete |
-| MEDIA-01 | Phase 2 | Pending |
-| MEDIA-02 | Phase 2 | Pending |
-| AB-01 | Phase 2 | Pending |
-| AB-02 | Phase 2 | Pending |
+| MEDIA-01 | Phase 2 | Complete |
+| MEDIA-02 | Phase 2 | Complete |
+| AB-01 | Phase 2 | Complete |
+| AB-02 | Phase 2 | Complete |
 | AGENT-01 | Phase 3 | Pending |
 | AGENT-02 | Phase 3 | Pending |
 | AGENT-03 | Phase 3 | Pending |

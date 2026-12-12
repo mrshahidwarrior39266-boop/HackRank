@@ -95,6 +95,7 @@ def evaluate_case_placements(
         "full-budget alternatives" in req.question.lower()
         or "signed contribution" in req.question.lower()
     )
+    is_complete_block_question = "book at most one complete block" in req.question.lower()
     question_ad_contribs = _parse_question_ad_contributions(req.question, req.as_of)
 
     evaluations: list[PlacementEvaluation] = []
@@ -218,12 +219,19 @@ def evaluate_case_placements(
                     denominator=total_den,
                 )
 
-        # Compute primary metric & optional reservation projection
+        # Compute primary metric & optional reservation / block projection
         signed_contrib, reservation_price = _parse_signed_contribution(limit)
         is_res_alt = bool(
             is_reservation_question
             and req.objective == "net_value"
             and signed_contrib is not None
+        )
+        is_block_alt = bool(
+            is_complete_block_question
+            and req.objective == "max_confirmed_outcomes"
+            and limit is not None
+            and limit.max_spend_usd is not None
+            and "indivisible booking" in limit.reason.lower()
         )
         projected_outcomes: int | None = None
         projected_net_val: float | None = None
@@ -251,6 +259,16 @@ def evaluate_case_placements(
                     unit="count",
                     value=None,
                     status=outcome_status,  # type: ignore[arg-type]
+                )
+            elif is_block_alt and limit is not None and limit.max_spend_usd is not None and spend_usd > 0:
+                projected_outcomes = math.floor(
+                    (limit.max_spend_usd / spend_usd) * (qualifying_outcomes or 0)
+                )
+                primary_res = PrimaryMetricResult(
+                    name="max_confirmed_outcomes",
+                    unit="count",
+                    value=projected_outcomes,
+                    status="projected",
                 )
             else:
                 primary_res = PrimaryMetricResult(
@@ -325,6 +343,7 @@ def evaluate_case_placements(
                 outcome_report_ids=outcome_report_ids,
                 secondary_report_ids=sec_report_ids,
                 is_reservation_alternative=is_res_alt,
+                is_complete_block_alternative=is_block_alt,
                 signed_contribution_per_order=signed_contrib,
                 projected_outcomes=projected_outcomes,
                 projected_net_value=projected_net_val,

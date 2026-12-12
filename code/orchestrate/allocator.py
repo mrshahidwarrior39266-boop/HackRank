@@ -80,6 +80,45 @@ def optimize_allocations(
             placements=placements,
         )
 
+    block_mode = any(p.is_complete_block_alternative for p in placements)
+    if block_mode:
+        eligible_blocks = [
+            p
+            for p in placements
+            if p.eligible
+            and p.is_complete_block_alternative
+            and p.secondary.status == "confirmed"
+            and p.secondary.meets_limit is True
+            and (p.projected_outcomes or 0) > 0
+            and p.ad_max_spend_usd is not None
+            and 0.0 < p.ad_max_spend_usd <= req.budget_usd
+            and (p.scope_max_spend_usd is None or p.ad_max_spend_usd <= p.scope_max_spend_usd)
+        ]
+        eligible_blocks.sort(
+            key=lambda p: (-(p.projected_outcomes or 0), p.ad_max_spend_usd or 0.0, p.scope_id, p.ad_variant_id)
+        )
+        if not eligible_blocks:
+            return AllocationPlan(
+                case_id=req.case_id,
+                allocations=[],
+                unallocated_budget_usd=_clean_num(req.budget_usd),
+                placements=placements,
+            )
+        winner = eligible_blocks[0]
+        alloc_amt = float(winner.ad_max_spend_usd or 0.0)
+        return AllocationPlan(
+            case_id=req.case_id,
+            allocations=[
+                AllocationItem(
+                    ad_variant_id=winner.ad_variant_id,
+                    scope=ScopeRef(scope_id=winner.scope_id),
+                    allocation_usd=_clean_num(alloc_amt),
+                )
+            ],
+            unallocated_budget_usd=_clean_num(req.budget_usd - alloc_amt),
+            placements=placements,
+        )
+
     # Standard multi-placement allocation
     valid = [
         p
