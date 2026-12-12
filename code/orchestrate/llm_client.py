@@ -279,6 +279,11 @@ class CachedLLMClient:
                 last_err = exc
                 retry_after = exc.headers.get("Retry-After") if exc.headers else None
                 wait_s = float(retry_after) if (retry_after and retry_after.isdigit()) else min(60.0, (2.0**attempt) * 2.5)
+                if exc.code == 429 and self.provider == "gemini" and self.model == "gemini-2.5-flash" and attempt >= 1:
+                    # Switch to higher-RPD free-tier Gemini Flash-Lite if Flash quota is exhausted
+                    self.model = "gemini-2.5-flash-lite"
+                    time.sleep(2.0)
+                    continue
                 if exc.code in (429, 500, 502, 503, 504):
                     time.sleep(wait_s)
                 else:

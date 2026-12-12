@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import sqlite3
 import struct
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from orchestrate.config import CODE_DIR, DatasetPaths
 from orchestrate.creative import format_timestamp_range
 from orchestrate.db import DatasetRepository
+from orchestrate.llm_client import UsageLedger, load_dotenv_files
 from orchestrate.models import MediaAssetDescriptor
 
 DEFAULT_MEDIA_CACHE_PATH = CODE_DIR / ".cache" / "media_index.json"
@@ -87,12 +92,28 @@ def _load_video_segments_by_ad(paths: DatasetPaths) -> dict[str, list[dict[str, 
     return out
 
 
+def _save_cache(cache_path: Path, index: dict[str, MediaAssetDescriptor]) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(
+        json.dumps(
+            {k: v.model_dump() for k, v in sorted(index.items())},
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
 def build_media_index(
     repo: DatasetRepository | None = None,
     cache_path: Path = DEFAULT_MEDIA_CACHE_PATH,
     enrich_with_llm: bool = False,
+    ledger: UsageLedger | None = None,
+    min_interval_sec: float = 4.2,
+    model: str = "gemini-2.5-flash",
 ) -> dict[str, MediaAssetDescriptor]:
     """Index all media files under dataset/media/ with disk caching and optional Gemini enrichment."""
+    load_dotenv_files()
     repo = repo or DatasetRepository()
     existing: dict[str, MediaAssetDescriptor] = {}
     if cache_path.exists():
@@ -107,11 +128,11 @@ def build_media_index(
 
     segments_by_ad = _load_video_segments_by_ad(repo.paths)
 
-    media_files = sorted(
-        p for p in repo.paths.media_dir.rglob("*") if p.is_file()
-    )
+    media_files = sorted(p for p in repo.paths.media_dir.rglob("*") if p.is_file())
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    last_call = 0.0
 
-    index: dict[str, MediaAssetDescriptor] = {}
+    index: dict[str, MediaAssetDescriptor] = dict(existing)
     for file_path in media_files:
         rel_path = str(file_path.relative_to(repo.paths.dataset_dir)).replace("\\", "/")
         sha = _sha256_file(file_path)
@@ -123,7 +144,11 @@ def build_media_index(
             continue
 
         ext = file_path.suffix.lower()
-        media_type: str = "image" if ext in {".jpg", ".jpeg", ".png"} else ("video" if ext == ".mp4" else "unknown")
+        media_type: str = (
+            "image"
+            if ext in {".jpg", ".jpeg", ".png"}
+            else ("video" if ext == ".mp4" else "unknown")
+        )
         width, height, duration_sec = None, None, None
         if media_type == "image":
             dims = _parse_jpg_dimensions(file_path)
@@ -166,61 +191,113 @@ def build_media_index(
             enrichment_source="local_metadata",
         )
 
-        if enrich_with_llm and (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")):
-            desc = _enrich_descriptor_gemini(file_path, desc)
+        if enrich_with_llm and api_key and media_type in ("image", "video"):
+            elapsed = time.monotonic() - last_call
+            if elapsed < min_interval_sec:
+                time.sleep(min_interval_sec - elapsed)
+            last_call = time.monotonic()
+            desc = _enrich_descriptor_gemini_rest(
+                file_path=file_path,
+                desc=desc,
+                api_key=api_key,
+                model=model,
+                ledger=ledger,
+            )
+            index[rel_path] = desc
+            _save_cache(cache_path, index)
+            done_cnt = sum(1 for v in index.values() if v.enrichment_source == "gemini_multimodal")
+            if done_cnt % 10 == 0 or done_cnt == len(media_files):
+                print(f"[media_index] Enriched {done_cnt}/{len(media_files)} assets", flush=True)
+        else:
+            index[rel_path] = desc
 
-        index[rel_path] = desc
-
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(
-        json.dumps(
-            {k: v.model_dump() for k, v in sorted(index.items())},
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+    _save_cache(cache_path, index)
     return index
 
 
-def _enrich_descriptor_gemini(
-    file_path: Path, desc: MediaAssetDescriptor
+def _enrich_descriptor_gemini_rest(
+    file_path: Path,
+    desc: MediaAssetDescriptor,
+    api_key: str,
+    model: str = "gemini-2.5-flash",
+    ledger: UsageLedger | None = None,
+    max_retries: int = 4,
 ) -> MediaAssetDescriptor:
-    """Optional free-tier Gemini multimodal enrichment when google-genai and API key exist."""
-    try:
-        from google import genai
-        from google.genai import types
-    except ImportError:
-        return desc
-
-    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-    if not api_key:
-        return desc
-
-    client = genai.Client(api_key=api_key)
+    """Enrich an image or video asset via Gemini REST inline_data with backoff."""
     mime = "image/jpeg" if desc.media_type == "image" else "video/mp4"
+    b64_data = base64.b64encode(file_path.read_bytes()).decode("ascii")
     prompt = (
-        "Analyze this ad creative concisely for marketing optimization. Return JSON with keys: "
-        "visual_summary (1-2 sentences), on_screen_text (list of exact visible text lines), "
-        "audio_summary (1 sentence if video, else empty), "
-        "key_scenes (list of {timestamp: 'MM:SS–MM:SS', note: 'what happens'} for videos)."
+        "Analyze this ad creative concisely for marketing budget optimization. Return ONLY JSON with keys: "
+        "visual_summary (1-2 sentences describing exact scene/product/subjects), "
+        "on_screen_text (array of exact visible text lines), "
+        "audio_summary (1 sentence for video voiceover/audio, or empty string for image), "
+        "key_scenes (array of {timestamp: 'MM:SS–MM:SS', note: 'exact visual/CTA event'} for videos, or [] for images)."
     )
-    data = file_path.read_bytes()
-    resp = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=[
-            types.Part.from_bytes(data=data, mime_type=mime),
-            prompt,
-        ],
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model}:generateContent?key={api_key}"
     )
-    parsed = json.loads(resp.text or "{}")
-    return desc.model_copy(
-        update={
-            "visual_summary": parsed.get("visual_summary") or desc.visual_summary,
-            "on_screen_text": parsed.get("on_screen_text") or desc.on_screen_text,
-            "audio_summary": parsed.get("audio_summary") or desc.audio_summary,
-            "key_scenes": parsed.get("key_scenes") or desc.key_scenes,
-            "enrichment_source": "gemini_multimodal",
+    body = json.dumps(
+        {
+            "contents": [
+                {
+                    "parts": [
+                        {"inline_data": {"mime_type": mime, "data": b64_data}},
+                        {"text": prompt},
+                    ]
+                }
+            ],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "temperature": 0.1,
+            },
         }
-    )
+    ).encode("utf-8")
+
+    cur_model = model
+    for attempt in range(max_retries):
+        try:
+            cur_url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{cur_model}:generateContent?key={api_key}"
+            )
+            req = urllib.request.Request(
+                cur_url, data=body, headers={"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = data["candidates"][0]["content"]["parts"][0]["text"]
+            um = data.get("usageMetadata", {})
+            if ledger is not None:
+                ledger.record(
+                    "gemini",
+                    cur_model,
+                    int(um.get("promptTokenCount", 0)),
+                    int(um.get("candidatesTokenCount", 0)),
+                    cached=False,
+                )
+            parsed = json.loads(text or "{}")
+            return desc.model_copy(
+                update={
+                    "visual_summary": parsed.get("visual_summary") or desc.visual_summary,
+                    "on_screen_text": parsed.get("on_screen_text") or desc.on_screen_text,
+                    "audio_summary": parsed.get("audio_summary") or desc.audio_summary,
+                    "key_scenes": parsed.get("key_scenes") or desc.key_scenes,
+                    "enrichment_source": "gemini_multimodal",
+                }
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and cur_model == "gemini-2.5-flash":
+                cur_model = "gemini-2.5-flash-lite"
+                time.sleep(2.0)
+                continue
+            if exc.code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
+                time.sleep(min(60.0, (2.0**attempt) * 5.0))
+                continue
+            return desc
+        except Exception:  # noqa: BLE001
+            if attempt < max_retries - 1:
+                time.sleep(2.0)
+                continue
+            return desc
+    return desc

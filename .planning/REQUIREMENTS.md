@@ -38,9 +38,9 @@ Requirements for the initial submission. Each maps cleanly to a roadmap phase.
 - [x] **EVAL-01**: Whole-agent evaluator (`code/evaluation/main.py`) audits all 500 cases across Evidence (`as_of`, scope, citations), Reasoning (metric math, creative grounding, test feasibility), and Decision (objective, eligibility, budget, secondary limit)
 - [x] **EVAL-02**: Evaluator writes one structured verdict per scored `case_id` to `code/evaluation/evaluation.md`
 - [x] **USAGE-01**: Token and cost reporter writes provider/model breakdown, call counts, input/output tokens, totals, and per-request averages for the final 500-case run to `code/evaluation/usage_report.md`
-- [ ] **PKG-01**: `code/README.md` documents setup, free-tier API config, one-command `output.csv` & evaluator reproduction, comparison logic, evaluator criteria, and nondeterminism notes
-- [ ] **PKG-02**: Clean `code.zip` contains runnable code, prompts, dependency manifest, `code/README.md`, scored agent traces, `evaluation/evaluation.md`, and `evaluation/usage_report.md` without `.venv`, caches, dataset, or API keys
-- [ ] **PKG-03**: `chat_transcript.zip` contains `log.txt` and `agent-trace.zip` at root, verified with `py -m zipfile -l` / Python `zipfile`
+- [x] **PKG-01**: `code/README.md` documents setup, free-tier API config, one-command `output.csv` & evaluator reproduction, comparison logic, evaluator criteria, and nondeterminism notes
+- [x] **PKG-02**: Clean `code.zip` contains runnable code, prompts, dependency manifest, `code/README.md`, scored agent traces, `evaluation/evaluation.md`, and `evaluation/usage_report.md` without `.venv`, caches, dataset, or API keys
+- [x] **PKG-03**: `chat_transcript.zip` contains `log.txt` and `agent-trace.zip` at root, verified with `py -m zipfile -l` / Python `zipfile`
 
 ## v2 Requirements
 
@@ -78,9 +78,9 @@ Deferred / optional enhancements beyond submission requirements.
 | EVAL-01 | Phase 4 | Complete |
 | EVAL-02 | Phase 4 | Complete |
 | USAGE-01 | Phase 4 | Complete |
-| PKG-01 | Phase 5 | Pending |
-| PKG-02 | Phase 5 | Pending |
-| PKG-03 | Phase 5 | Pending |
+| PKG-01 | Phase 5 | Complete |
+| PKG-02 | Phase 5 | Complete |
+| PKG-03 | Phase 5 | Complete |
 
 **Coverage:**
 - v1 requirements: 20 total

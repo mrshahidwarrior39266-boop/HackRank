@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from orchestrate.ab_analysis import analyze_case_ab_tests, evaluate_test_feasibility
 from orchestrate.allocator import optimize_allocations
-from orchestrate.creative import get_case_video_segments
+from orchestrate.creative import get_case_video_segments, get_peer_benchmarks
 from orchestrate.db import DatasetRepository
 from orchestrate.metrics import evaluate_case_placements
 from orchestrate.models import MarketingRequest
@@ -350,6 +350,14 @@ def evaluate_run(
                         allowed_ids.add(d.secondary_report_id)
         for seg in video_segs:
             allowed_ids.add(seg.segment_report_id)
+        for pb in get_peer_benchmarks(req, scopes, repo):
+            allowed_ids.add(pb.ad.ad_id)
+            allowed_ids.add(pb.scope.scope_id)
+            allowed_ids.add(pb.delivery.delivery_id)
+            if pb.outcome_report_id:
+                allowed_ids.add(pb.outcome_report_id)
+            if pb.secondary_report_id:
+                allowed_ids.add(pb.secondary_report_id)
 
         ev_ok, ev_steps, ev_fail = _check_evidence(
             req, row, trace, repo, allowed_ids, brief.file_path

@@ -495,9 +495,48 @@ def _clean_or_float(v: float) -> float | int:
 
 def _compact_evidence_for_llm(pkt: CaseEvidencePacket) -> str:
     """Serialize a token-lean JSON evidence packet for the LLM."""
+    import math
+
+    relevant_ad_ids = {p.ad_variant_id for p in pkt.placements}
+    for pb in pkt.peer_benchmarks:
+        relevant_ad_ids.add(pb.ad.ad_id)
+    for cmp in pkt.ab_comparisons:
+        for arm in cmp.arms:
+            relevant_ad_ids.update(arm.ad_ids)
+
+    placement_dicts = []
+    for p in pkt.placements:
+        outcomes_per_100 = (
+            round(100.0 * p.qualifying_outcomes / p.spend_usd, 2)
+            if p.qualifying_outcomes is not None and p.spend_usd > 0
+            else None
+        )
+        max_tol = (
+            math.floor(p.secondary.denominator * p.secondary.limit / 100.0)
+            if p.secondary.denominator is not None and p.secondary.operator == "<="
+            else None
+        )
+        placement_dicts.append(
+            {
+                "ad_variant_id": p.ad_variant_id,
+                "scope_id": p.scope_id,
+                "eligible": p.eligible,
+                "effective_cap_usd": p.effective_cap_usd,
+                "spend_usd": p.spend_usd,
+                "qualifying_outcomes": p.qualifying_outcomes,
+                "outcomes_per_100_usd": outcomes_per_100,
+                "max_tolerated_secondary_count": max_tol,
+                "primary": p.primary.model_dump(),
+                "secondary": p.secondary.model_dump(),
+                "active_limit": p.active_limit.model_dump() if p.active_limit else None,
+                "projected_outcomes": p.projected_outcomes,
+                "projected_net_value": p.projected_net_value,
+            }
+        )
+
     payload = {
         "request": pkt.request.model_dump(),
-        "brief_summary": pkt.brief.markdown[:900],
+        "brief_summary": pkt.brief.markdown[:500],
         "scopes": [
             {
                 "scope_id": s.scope_id,
@@ -514,23 +553,7 @@ def _compact_evidence_for_llm(pkt: CaseEvidencePacket) -> str:
         ],
         "verified_allocations": [a.model_dump() for a in pkt.plan.allocations],
         "unallocated_budget_usd": pkt.plan.unallocated_budget_usd,
-        "placements": [
-            {
-                "ad_variant_id": p.ad_variant_id,
-                "scope_id": p.scope_id,
-                "eligible": p.eligible,
-                "effective_cap_usd": p.effective_cap_usd,
-                "spend_usd": p.spend_usd,
-                "qualifying_outcomes": p.qualifying_outcomes,
-                "funnel_events": p.funnel_events,
-                "primary": p.primary.model_dump(),
-                "secondary": p.secondary.model_dump(),
-                "active_limit": p.active_limit.model_dump() if p.active_limit else None,
-                "projected_outcomes": p.projected_outcomes,
-                "projected_net_value": p.projected_net_value,
-            }
-            for p in pkt.placements
-        ],
+        "placements": placement_dicts,
         "ads": {
             aid: {
                 "ad_source": ad.ad_source,
@@ -540,11 +563,18 @@ def _compact_evidence_for_llm(pkt: CaseEvidencePacket) -> str:
                 "media_summary": pkt.media_descriptors[aid].visual_summary
                 if aid in pkt.media_descriptors
                 else None,
+                "on_screen_text": pkt.media_descriptors[aid].on_screen_text
+                if aid in pkt.media_descriptors
+                else [],
+                "audio_summary": pkt.media_descriptors[aid].audio_summary
+                if aid in pkt.media_descriptors
+                else "",
                 "key_scenes": pkt.media_descriptors[aid].key_scenes
                 if aid in pkt.media_descriptors
                 else [],
             }
             for aid, ad in pkt.ads_by_id.items()
+            if aid in relevant_ad_ids
         },
         "ab_comparisons": [c.model_dump() for c in pkt.ab_comparisons],
         "video_segments": [s.model_dump() for s in pkt.video_segments],
@@ -564,7 +594,6 @@ def _compact_evidence_for_llm(pkt: CaseEvidencePacket) -> str:
             for pb in pkt.peer_benchmarks
         ],
         "test_feasibility": pkt.test_feasibility.model_dump() if pkt.test_feasibility else None,
-        "allowed_source_ids": sorted(pkt.allowed_source_ids),
     }
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
 
@@ -590,6 +619,7 @@ def verify_and_repair_output(
             repairs.append(f"Dropped unverified source_id '{sid}'.")
 
     # Sanitize creative recommendations
+    seg_by_id = {s.segment_report_id: s for s in pkt.video_segments}
     creative_recs: list[dict[str, Any]] = []
     for item in raw_synthesis.get("creative_recommendations") or []:
         if not isinstance(item, dict):
@@ -602,13 +632,21 @@ def verify_and_repair_output(
         if src is not None and src not in pkt.allowed_source_ids:
             repairs.append(f"Removed unknown creative source_id '{src}'.")
             src = None
+        ref_val = item.get("reference")
+        if src and src in seg_by_id:
+            exact_range = seg_by_id[src].timestamp_range
+            if ref_val != exact_range:
+                repairs.append(
+                    f"Aligned video segment reference '{ref_val}' to '{exact_range}' for {src}."
+                )
+                ref_val = exact_range
         cleaned = {
             "ad_variant_id": ad_id,
             "element": str(item.get("element") or "creative"),
             "proposed_change": str(item.get("proposed_change") or ""),
         }
-        if item.get("reference"):
-            cleaned["reference"] = str(item["reference"])
+        if ref_val:
+            cleaned["reference"] = str(ref_val)
         if item.get("reason"):
             cleaned["reason"] = str(item["reason"])
         if src:
@@ -655,7 +693,7 @@ def verify_and_repair_output(
                     entry["fits_deadline"] = pkt.test_feasibility.fits_deadline
         comparisons.append(entry)
 
-    # Ensure every visible analyzed A/B test is represented if the question relates to comparisons
+    # Ensure every visible analyzed A/B test is represented and proposed test is present when requested
     represented_cmps = {c.get("comparison_id") for c in comparisons if c.get("status") == "analyzed"}
     for cmp in pkt.ab_comparisons:
         if cmp.comparison_id not in represented_cmps:
@@ -664,6 +702,15 @@ def verify_and_repair_output(
             for dc in det["comparisons"]:
                 if dc.get("comparison_id") == cmp.comparison_id:
                     comparisons.insert(0, dc)
+
+    if (_wants_proposed_test(pkt.request.question) or pkt.test_feasibility is not None) and not any(
+        c.get("status") == "proposed" for c in comparisons
+    ):
+        repairs.append("Inserted missing proposed comparison from deterministic feasibility.")
+        det = _synthesize_deterministic(pkt)
+        for dc in det["comparisons"]:
+            if dc.get("status") == "proposed":
+                comparisons.append(dc)
 
     rationale = str(raw_synthesis.get("rationale") or "").strip()
     if not rationale:
@@ -787,28 +834,52 @@ def run_cases_batch(
         except Exception as exc:  # noqa: BLE001
             batch_meta["batch_error"] = str(exc)
 
+        # If a batch failed to parse, retry in smaller 2-case sub-batches so valid JSON succeeds
+        if "batch_error" in batch_meta and len(packets) > 2:
+            sub_parsed: dict[str, dict[str, Any]] = {}
+            for s_idx in range(0, len(packets), 2):
+                sub_pkts = packets[s_idx : s_idx + 2]
+                sub_prompt = (
+                    "Process EACH case below independently using only its own EVIDENCE_PACKET. "
+                    "Return ONLY a JSON object mapping each case_id to its structured response object.\n\n"
+                    + "\n\n".join(
+                        f"CASE {sp.request.case_id}:\n{_compact_evidence_for_llm(sp)}"
+                        for sp in sub_pkts
+                    )
+                )
+                try:
+                    sres = llm.generate_json(SYSTEM_PROMPT, sub_prompt)
+                    sobj = json.loads(sres.text)
+                    if isinstance(sobj, dict):
+                        for k, v in sobj.items():
+                            if isinstance(v, dict):
+                                sub_parsed[str(k)] = v
+                except Exception:  # noqa: BLE001
+                    pass
+            if sub_parsed:
+                parsed_map.update(sub_parsed)
+
         for pkt in packets:
             cid = pkt.request.case_id
             case_llm_meta = dict(batch_meta)
             raw_syn = parsed_map.get(cid)
+            if raw_syn is not None and "batch_error" in case_llm_meta:
+                case_llm_meta["used_live_llm"] = True
+                case_llm_meta["recovered_via_subbatch"] = True
             if raw_syn is None:
                 try:
-                    if "batch_error" not in batch_meta:
-                        res1 = llm.generate_json(
-                            SYSTEM_PROMPT, f"EVIDENCE_PACKET:\n{_compact_evidence_for_llm(pkt)}"
-                        )
-                        raw_syn = json.loads(res1.text)
-                        case_llm_meta = {
-                            "provider": llm.provider,
-                            "model": llm.model,
-                            "used_live_llm": True,
-                            "input_tokens": res1.input_tokens,
-                            "output_tokens": res1.output_tokens,
-                            "cached": res1.cached,
-                        }
-                    else:
-                        raw_syn = _synthesize_deterministic(pkt)
-                        case_llm_meta["used_live_llm"] = False
+                    res1 = llm.generate_json(
+                        SYSTEM_PROMPT, f"EVIDENCE_PACKET:\n{_compact_evidence_for_llm(pkt)}"
+                    )
+                    raw_syn = json.loads(res1.text)
+                    case_llm_meta = {
+                        "provider": llm.provider,
+                        "model": llm.model,
+                        "used_live_llm": True,
+                        "input_tokens": res1.input_tokens,
+                        "output_tokens": res1.output_tokens,
+                        "cached": res1.cached,
+                    }
                 except Exception as exc1:  # noqa: BLE001
                     raw_syn = _synthesize_deterministic(pkt)
                     case_llm_meta["used_live_llm"] = False
@@ -831,4 +902,6 @@ def run_cases_batch(
                     encoding="utf-8",
                 )
             results.append(row)
+            if len(results) % 50 == 0 or len(results) == len(requests):
+                print(f"[agent] Processed {len(results)}/{len(requests)} cases", flush=True)
     return results

@@ -114,7 +114,7 @@ def build_code_zip(
         ignored: set[str] = set()
         for name in names:
             p = Path(directory) / name
-            if name in EXCLUDE_DIRS or name in EXCLUDE_FILES or name.startswith(".env."):
+            if name in EXCLUDE_DIRS or name in EXCLUDE_FILES or (name.startswith(".env.") and name != ".env.example"):
                 ignored.add(name)
             elif p.is_file() and p.suffix in EXCLUDE_SUFFIXES:
                 ignored.add(name)

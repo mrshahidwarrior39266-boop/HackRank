@@ -107,11 +107,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.limit is not None:
         requests = requests[: args.limit]
 
-    media_index = build_media_index(repo=repo, enrich_with_llm=args.enrich_media)
     llm = CachedLLMClient(
         provider=args.provider, model=args.model, min_interval_sec=args.min_interval
     )
     llm.ledger.requests_count = len(requests)
+    media_index = build_media_index(
+        repo=repo,
+        enrich_with_llm=args.enrich_media,
+        ledger=llm.ledger,
+    )
 
     results = run_cases_batch(
         requests=requests,
