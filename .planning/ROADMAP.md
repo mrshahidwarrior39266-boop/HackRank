@@ -10,7 +10,7 @@ Build a free-tier-efficient, deterministically grounded campaign decision agent 
 - Integer phases (1, 2, 3, 4, 5): Planned milestone work
 - Decimal phases (e.g., 2.1): Urgent insertions (marked with INSERTED)
 
-- [ ] **Phase 1: Deterministic Data, Cutoff & Budget Engine** - Query all 8 SQLite DBs + 30 briefs with strict `as_of` gating, metric math, cap resolution, and deterministic budget allocation verified on the 37 sample cases
+- [x] **Phase 1: Deterministic Data, Cutoff & Budget Engine** - Query all 8 SQLite DBs + 30 briefs with strict `as_of` gating, metric math, cap resolution, and deterministic budget allocation verified on the 37 sample cases
 - [ ] **Phase 2: Multimodal Creative Cache & A/B Analysis Engine** - Index all 88 `.jpg`/`.mp4` assets once into a cached creative store, align video segment windows, and implement A/B arm aggregation + test feasibility calculations
 - [ ] **Phase 3: Campaign Decision Agent & Output Contract** - Implement `code/main.py` with free-tier LLM adapter, Pydantic v2 structured output, deterministic self-repair, trace logging, and 37-sample + 500-case CSV writer
 - [ ] **Phase 4: Whole-Agent Evaluator & Usage Reporting** - Implement `code/evaluation/main.py` to audit Evidence, Reasoning, and Decision across all 500 cases and write `evaluation/evaluation.md` and `evaluation/usage_report.md`
@@ -75,7 +75,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Deterministic Data, Cutoff & Budget Engine | 0/TBD | Not started | - |
+| 1. Deterministic Data, Cutoff & Budget Engine | 1/1 | Complete | 2026-12-12 |
 | 2. Multimodal Creative Cache & A/B Analysis Engine | 0/TBD | Not started | - |
 | 3. Campaign Decision Agent & Output Contract | 0/TBD | Not started | - |
 | 4. Whole-Agent Evaluator & Usage Reporting | 0/TBD | Not started | - |

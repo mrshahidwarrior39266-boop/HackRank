@@ -9,14 +9,14 @@ Requirements for the initial submission. Each maps cleanly to a roadmap phase.
 
 ### Data & Metric Engine
 
-- [ ] **DATA-01**: System queries all 8 SQLite databases and 30 campaign briefs (`dataset/campaign_briefs/`) by `case_id` and `campaign_id`
-- [ ] **DATA-02**: System enforces `as_of` cutoff across `outcome_reports`, `secondary_reports`, `ab_tests`, `ad_limits`, and `video_segment_metrics`, marking unsettled rows (`settles_on > as_of` or `NULL` counts) as `pending` (`null`)
-- [ ] **DATA-03**: System computes exact primary metrics (`cost_per_outcome`, `net_value` using `outcome_value_usd`/`incentive_cost_usd`, `max_confirmed_outcomes`) and secondary metrics (`<=`, `>=`) with `meets_limit` boolean or `null`
-- [ ] **DATA-04**: System resolves placement eligibility (`case_scopes.eligible == 1`) and effective spend/fulfillment caps (`case_scopes.max_spend_usd`, `ad_limits.max_spend_usd`, `remaining_capacity`)
+- [x] **DATA-01**: System queries all 8 SQLite databases and 30 campaign briefs (`dataset/campaign_briefs/`) by `case_id` and `campaign_id`
+- [x] **DATA-02**: System enforces `as_of` cutoff across `outcome_reports`, `secondary_reports`, `ab_tests`, `ad_limits`, and `video_segment_metrics`, marking unsettled rows (`settles_on > as_of` or `NULL` counts) as `pending` (`null`)
+- [x] **DATA-03**: System computes exact primary metrics (`cost_per_outcome`, `net_value` using `outcome_value_usd`/`incentive_cost_usd`, `max_confirmed_outcomes`) and secondary metrics (`<=`, `>=`) with `meets_limit` boolean or `null`
+- [x] **DATA-04**: System resolves placement eligibility (`case_scopes.eligible == 1`) and effective spend/fulfillment caps (`case_scopes.max_spend_usd`, `ad_limits.max_spend_usd`, `remaining_capacity`)
 
 ### Budget Optimization
 
-- [ ] **OPT-01**: System deterministically allocates `budget_usd` across eligible, limit-passing ad/scope pairs to optimize the client objective while strictly satisfying all spend/capacity caps and setting `unallocated_budget_usd` to `budget_usd - sum(allocations)`
+- [x] **OPT-01**: System deterministically allocates `budget_usd` across eligible, limit-passing ad/scope pairs to optimize the client objective while strictly satisfying all spend/capacity caps and setting `unallocated_budget_usd` to `budget_usd - sum(allocations)`
 
 ### Creative & A/B Intelligence
 
@@ -61,11 +61,11 @@ Deferred / optional enhancements beyond submission requirements.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| DATA-01 | Phase 1 | Pending |
-| DATA-02 | Phase 1 | Pending |
-| DATA-03 | Phase 1 | Pending |
-| DATA-04 | Phase 1 | Pending |
-| OPT-01 | Phase 1 | Pending |
+| DATA-01 | Phase 1 | Complete |
+| DATA-02 | Phase 1 | Complete |
+| DATA-03 | Phase 1 | Complete |
+| DATA-04 | Phase 1 | Complete |
+| OPT-01 | Phase 1 | Complete |
 | MEDIA-01 | Phase 2 | Pending |
 | MEDIA-02 | Phase 2 | Pending |
 | AB-01 | Phase 2 | Pending |
