@@ -184,6 +184,24 @@ def audit_output_against_raw_tables(
             if abs(total_alloc + unalloc - budget) > 1e-5:
                 fails.append(f"Raw audit: budget {total_alloc} + {unalloc} != {budget}.")
 
+            # 4a. Check "Require at least N confirmed outcomes" and "must reserve one workspace creative"
+            m_min_out = re.search(r"Require\s+at\s+least\s+(\d+)\s+confirmed\s+outcomes\b", req["question"], re.I)
+            if m_min_out:
+                min_out = int(m_min_out.group(1))
+                for a in allocs:
+                    aid, sid = a["ad_variant_id"], a["scope"]["scope_id"]
+                    pair_dels = [d for d in dels if d["scope_id"] == sid and d["ad_id"] == aid]
+                    os_list = [out_snaps.get(d["delivery_id"]) for d in pair_dels]
+                    cnt = sum(x["count"] for x in os_list if x and x["count"] is not None)
+                    if cnt < min_out:
+                        fails.append(
+                            f"Raw audit: allocation {aid}/{sid} has {cnt} confirmed outcomes < required floor {min_out}."
+                        )
+            if re.search(r"must\s+reserve\s+one\s+workspace\s+creative\b", req["question"], re.I):
+                funded_ads = {a["ad_variant_id"] for a in allocs}
+                if len(funded_ads) > 1:
+                    fails.append(f"Raw audit: reserved {len(funded_ads)} creatives; must reserve at most one.")
+
             # 4b. Recompute decision_metrics_json directly from raw SQLite rows
             for dm in json.loads(row["decision_metrics_json"]):
                 aid = dm.get("ad_variant_id")
@@ -273,13 +291,44 @@ def audit_output_against_raw_tables(
                             )
 
             # 7. Independent raw-text test cost & deadline feasibility audit (catches case_50, case_433, case_459)
+            parsed_comps = json.loads(row["comparisons_json"])
+            for comp in parsed_comps:
+                if comp.get("status") == "proposed":
+                    arms_txt = " ".join(comp.get("arms") or []).lower()
+                    if (
+                        not comp.get("arms")
+                        or "current control creative" in arms_txt
+                        or "single-variable treatment creative" in arms_txt
+                    ):
+                        fails.append("Raw audit: proposed comparison uses generic filler arms instead of grounded creatives.")
             _audit_raw_feasibility(
                 req=req,
                 active_limits=list(active_limits.values()),
                 unalloc=unalloc,
-                comparisons=json.loads(row["comparisons_json"]),
+                comparisons=parsed_comps,
                 fails=fails,
             )
+
+            # 8. Deterministic prose claim verification on rationale
+            rationale_txt = row.get("rationale") or ""
+            for m_del in re.finditer(r"\b(delivery_\d+)\b", rationale_txt):
+                did_tok = m_del.group(1)
+                if did_tok in all_del_scope:
+                    true_sc = all_del_scope[did_tok]
+                    # Check a local 80-char window around delivery_XX mention for wrong scope_YY
+                    win_start = max(0, m_del.start() - 40)
+                    win_end = min(len(rationale_txt), m_del.end() + 60)
+                    window_scopes = _SCOPE_TOK_RE.findall(rationale_txt[win_start:win_end])
+                    if window_scopes and true_sc not in window_scopes:
+                        fails.append(
+                            f"Raw audit: rationale pairs {did_tok} with {window_scopes} instead of true {true_sc}."
+                        )
+            for comp in parsed_comps:
+                if comp.get("status") == "proposed" and comp.get("fits_deadline") is False:
+                    if re.search(r"\b(?:meets|fits|can\s+report\s+by)\b[^.]{0,30}\bdeadline\b", rationale_txt, re.I) and not re.search(
+                        r"\b(?:miss|misses|cannot|not\s+meet|fails)\b", rationale_txt, re.I
+                    ):
+                        fails.append("Raw audit: rationale claims deadline is met while fits_deadline=False.")
 
             results[cid] = IndependentAuditResult(cid, not fails, fails)
     finally:

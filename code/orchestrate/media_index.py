@@ -20,6 +20,7 @@ from orchestrate.llm_client import UsageLedger, load_dotenv_files
 from orchestrate.models import MediaAssetDescriptor
 
 DEFAULT_MEDIA_CACHE_PATH = CODE_DIR / ".cache" / "media_index.json"
+SEED_MEDIA_INDEX_PATH = Path(__file__).resolve().parent / "media_index_seed.json"
 
 
 def _sha256_file(path: Path) -> str:
@@ -116,8 +117,11 @@ def build_media_index(
     load_dotenv_files()
     repo = repo or DatasetRepository()
     existing: dict[str, MediaAssetDescriptor] = {}
-    if cache_path.exists():
-        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    load_path = cache_path if cache_path.exists() else (
+        SEED_MEDIA_INDEX_PATH if SEED_MEDIA_INDEX_PATH.exists() else None
+    )
+    if load_path is not None:
+        raw = json.loads(load_path.read_text(encoding="utf-8"))
         for k, v in raw.items():
             existing[k] = MediaAssetDescriptor(**v)
 

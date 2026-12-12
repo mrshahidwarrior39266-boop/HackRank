@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from orchestrate.models import (
     AllocationItem,
     AllocationPlan,
@@ -10,6 +12,14 @@ from orchestrate.models import (
     PlacementEvaluation,
     ScopeRef,
 )
+
+_MIN_OUTCOMES_RE = re.compile(r"Require\s+at\s+least\s+(\d+)\s+confirmed\s+outcomes\b", re.I)
+_SINGLE_CREATIVE_RE = re.compile(r"must\s+reserve\s+one\s+workspace\s+creative\b", re.I)
+
+
+def _parse_min_confirmed_outcomes(question: str) -> int | None:
+    m = _MIN_OUTCOMES_RE.search(question)
+    return int(m.group(1)) if m else None
 
 
 def _clean_num(val: float) -> float | int:
@@ -120,6 +130,9 @@ def optimize_allocations(
         )
 
     # Standard multi-placement allocation
+    min_outcomes = _parse_min_confirmed_outcomes(req.question)
+    single_creative_only = bool(_SINGLE_CREATIVE_RE.search(req.question))
+
     valid = [
         p
         for p in placements
@@ -129,11 +142,16 @@ def optimize_allocations(
         and p.secondary.status == "confirmed"
         and p.secondary.meets_limit is True
         and (p.effective_cap_usd is None or p.effective_cap_usd > 0.0)
+        and (min_outcomes is None or (p.qualifying_outcomes or 0) >= min_outcomes)
     ]
     if req.objective == "net_value":
         valid = [p for p in valid if float(p.primary.value or 0.0) > 0.0]
 
     valid.sort(key=lambda p: _candidate_sort_key(p, req))
+    if single_creative_only and len(valid) > 1:
+        # Reserve at most one ad creative (keep top-ranked ad across eligible scopes)
+        top_ad = valid[0].ad_variant_id
+        valid = [p for p in valid if p.ad_variant_id == top_ad]
 
     remaining_budget = float(req.budget_usd)
     scope_remaining: dict[str, float] = {

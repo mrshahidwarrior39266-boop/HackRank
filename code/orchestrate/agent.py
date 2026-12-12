@@ -37,6 +37,7 @@ from orchestrate.prompts import SYSTEM_PROMPT
 DEFAULT_TRACES_DIR = CODE_DIR / "traces"
 
 _DELIVERY_ID_RE = re.compile(r"\bdelivery_\d+\b")
+_AD_ID_RE = re.compile(r"\bad_\d+\b")
 _SCOPE_ID_RE = re.compile(r"\bscope_\d+\b")
 _TS_RANGE_RE = re.compile(r"(\d{2}):(\d{2}(?:\.\d+)?)\s*[–-]\s*(\d{2}):(\d{2}(?:\.\d+)?)")
 
@@ -411,6 +412,108 @@ def _wants_creative_rec(question: str) -> bool:
     )
 
 
+def _build_grounded_proposed_comparison(
+    pkt: CaseEvidencePacket,
+    creative_recs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build an evidence-grounded proposed A/B comparison referencing real ads, scenes, copy, and scopes."""
+    req = pkt.request
+    q_ads = _AD_ID_RE.findall(req.question)
+    cr_list = creative_recs or []
+    target_ad = (
+        next((a for a in q_ads if a in pkt.ads_by_id), None)
+        or (cr_list[0].get("ad_variant_id") if cr_list else None)
+        or (pkt.plan.allocations[0].ad_variant_id if pkt.plan.allocations else None)
+        or next((p.ad_variant_id for p in pkt.placements if p.eligible), None)
+        or next(iter(pkt.ads_by_id.keys()), "ad_variant")
+    )
+    ad = pkt.ads_by_id.get(target_ad)
+    media = pkt.media_descriptors.get(target_ad)
+
+    target_scope_id = (
+        pkt.plan.allocations[0].scope.scope_id
+        if pkt.plan.allocations
+        else next((s.scope_id for s in pkt.scopes if s.eligible == 1), None)
+    )
+    scope = next((s for s in pkt.scopes if s.scope_id == target_scope_id), None)
+    loc = (scope.region or scope.country) if scope else "target market"
+    plat = f"{scope.platform}/{scope.channel}" if scope else "placement"
+    aud = scope.audience if scope else "eligible audience"
+    cta_lbl = ad.cta if (ad and ad.cta) else "CTA"
+
+    copy_raw = (ad.ad_copy or "").strip() if ad else ""
+    copy_snippet = (copy_raw.split(".")[0][:65].strip() if copy_raw else "")
+    ad_segs = [s for s in pkt.video_segments if s.ad_id == target_ad] or list(pkt.video_segments)
+    best_seg = max(
+        ad_segs,
+        key=lambda s: (s.cta_clicks_per_100_starts or 0.0, -s.segment_start_ms),
+        default=None,
+    )
+
+    cr0 = next((c for c in cr_list if c.get("proposed_change")), None)
+    if cr0 is not None:
+        ref_txt = cr0.get("reference") or copy_snippet or cr0.get("element", "baseline")
+        arm_a = f"A: Current {target_ad} ({str(ref_txt)[:65]})"
+        arm_b = f"B: {target_ad} edit ({str(cr0['proposed_change'])[:85]})"
+        varied = [f"{cr0.get('element', 'creative element')} ({cr0.get('reference') or 'isolated edit'})"]
+    elif best_seg is not None:
+        arm_a = f"A: Current {target_ad} opening"
+        arm_b = (
+            f"B: {target_ad} opening leading with {best_seg.timestamp_range} "
+            f"({best_seg.cta_clicks_per_100_starts or 0:.2f} CTA clicks/100 starts)"
+        )
+        varied = [f"video opening segment ({best_seg.timestamp_range} moved to 00:00)"]
+    elif pkt.peer_benchmarks:
+        pb = pkt.peer_benchmarks[0]
+        arm_a = f"A: Current {target_ad} ('{copy_snippet or target_ad}')"
+        arm_b = f"B: {target_ad} testing single angle inspired by {pb.ad.brand} ({pb.ad.ad_id})"
+        varied = [f"single creative message adapted from {pb.ad.brand} ({pb.ad.ad_id})"]
+    elif pkt.ab_comparisons:
+        last_cmp = pkt.ab_comparisons[-1]
+        chg = last_cmp.arms[-1].changed_element[:70] if last_cmp.arms else "isolated creative element"
+        arm_a = f"A: Control {target_ad} ('{copy_snippet or target_ad}')"
+        arm_b = f"B: {target_ad} isolating single variable from {last_cmp.comparison_id}"
+        varied = [f"isolated single element ({chg})"]
+    else:
+        scene_hint = (
+            media.key_scenes[0]["timestamp"]
+            if (media and media.key_scenes)
+            else (media.visual_summary[:55] if media else "opening element")
+        )
+        is_vid = bool(media and media.media_type == "video")
+        arm_a = f"A: Current {target_ad} ('{copy_snippet or scene_hint}')"
+        arm_b = (
+            f"B: {target_ad} testing revised {'opening scene (' + scene_hint + ')' if is_vid else 'opening copy line'}"
+        )
+        varied = [f"{target_ad} {'opening scene' if is_vid else 'opening copy line'}"]
+
+    held_fixed = [
+        f"audience ({aud})",
+        f"placement ({loc} {plat})",
+        f"CTA ({cta_lbl})",
+        "offer and equal arm spend",
+    ]
+    prop: dict[str, Any] = {
+        "status": "proposed",
+        "comparison_id": None,
+        "arms": [arm_a, arm_b],
+        "varied": varied,
+        "held_fixed": held_fixed,
+        "decision_rule": (
+            f"Switch to B on {target_ad} only if it improves {req.objective} and "
+            f"{req.secondary_metric} stays {req.secondary_operator} {req.secondary_limit_pct:g}% after both arms settle."
+        ),
+    }
+    if pkt.test_feasibility is not None:
+        if pkt.test_feasibility.estimated_cost_usd is not None:
+            prop["estimated_cost_usd"] = _clean_or_float(pkt.test_feasibility.estimated_cost_usd)
+            prop["available_for_test_usd"] = _clean_or_float(pkt.test_feasibility.available_for_test_usd)
+            prop["fits_budget"] = pkt.test_feasibility.fits_budget
+        if pkt.test_feasibility.fits_deadline is not None:
+            prop["fits_deadline"] = pkt.test_feasibility.fits_deadline
+    return prop
+
+
 def _synthesize_deterministic(pkt: CaseEvidencePacket) -> dict[str, Any]:
     """Deterministic fallback synthesis for comparisons, creative recs, and rationale."""
     req = pkt.request
@@ -479,25 +582,7 @@ def _synthesize_deterministic(pkt: CaseEvidencePacket) -> dict[str, Any]:
             )
 
     if _wants_proposed_test(req.question) or pkt.test_feasibility is not None:
-        prop: dict[str, Any] = {
-            "status": "proposed",
-            "comparison_id": None,
-            "arms": ["Current control creative", "Single-variable treatment creative"],
-            "varied": ["single targeted creative element"],
-            "held_fixed": ["audience", "placement", "offer", "CTA", "arm spend"],
-            "decision_rule": (
-                f"Switch only if the treatment improves {req.objective} and "
-                f"{req.secondary_metric} stays {req.secondary_operator} {req.secondary_limit_pct:g}% after both arms settle."
-            ),
-        }
-        if pkt.test_feasibility is not None:
-            if pkt.test_feasibility.estimated_cost_usd is not None:
-                prop["estimated_cost_usd"] = _clean_or_float(pkt.test_feasibility.estimated_cost_usd)
-                prop["available_for_test_usd"] = _clean_or_float(pkt.test_feasibility.available_for_test_usd)
-                prop["fits_budget"] = pkt.test_feasibility.fits_budget
-            if pkt.test_feasibility.fits_deadline is not None:
-                prop["fits_deadline"] = pkt.test_feasibility.fits_deadline
-        comparisons.append(prop)
+        comparisons.append(_build_grounded_proposed_comparison(pkt, creative_recs))
 
     # Concise rationale
     if pkt.plan.allocations:
@@ -577,6 +662,7 @@ def _compact_evidence_for_llm(pkt: CaseEvidencePacket) -> str:
     scope_by_id = {s.scope_id: s for s in pkt.scopes}
     placement_by_pair = {(p.ad_variant_id, p.scope_id): p for p in pkt.placements}
     referenced_deliveries = []
+    peer_by_did = {pb.delivery.delivery_id: pb for pb in pkt.peer_benchmarks}
     for did in mentioned_dids:
         if did in del_by_id:
             d = del_by_id[did]
@@ -594,6 +680,23 @@ def _compact_evidence_for_llm(pkt: CaseEvidencePacket) -> str:
                     "qualifying_outcomes": pl.qualifying_outcomes if pl else None,
                     "primary": pl.primary.model_dump() if pl else None,
                     "secondary": pl.secondary.model_dump() if pl else None,
+                }
+            )
+        elif did in peer_by_did:
+            pb = peer_by_did[did]
+            referenced_deliveries.append(
+                {
+                    "delivery_id": did,
+                    "ad_id": pb.ad.ad_id,
+                    "ad_source": "peer",
+                    "brand": pb.ad.brand,
+                    "scope_id": pb.scope.scope_id,
+                    "eligible": False,
+                    "region": pb.scope.region,
+                    "country": pb.scope.country,
+                    "outcome_event": pb.outcome_event,
+                    "cost_per_outcome": pb.cost_per_outcome,
+                    "secondary_value": pb.secondary_value,
                 }
             )
 
@@ -806,6 +909,17 @@ def verify_and_repair_output(
         if status == "analyzed":
             entry["finding"] = str(comp.get("finding") or "")
         else:
+            arms_str = " ".join(entry["arms"]).lower()
+            if (
+                not entry["arms"]
+                or "current control creative" in arms_str
+                or "single-variable treatment creative" in arms_str
+            ):
+                grounded = _build_grounded_proposed_comparison(pkt, creative_recs)
+                entry["arms"] = grounded["arms"]
+                entry["varied"] = grounded["varied"]
+                entry["held_fixed"] = grounded["held_fixed"]
+                repairs.append("Replaced generic proposed-test arms with grounded creative/scope details.")
             entry["decision_rule"] = str(
                 comp.get("decision_rule")
                 or f"Switch if primary objective improves and {pkt.request.secondary_metric} remains {pkt.request.secondary_operator} {pkt.request.secondary_limit_pct:g}%."
@@ -832,16 +946,33 @@ def verify_and_repair_output(
     if (_wants_proposed_test(pkt.request.question) or pkt.test_feasibility is not None) and not any(
         c.get("status") == "proposed" for c in comparisons
     ):
-        repairs.append("Inserted missing proposed comparison from deterministic feasibility.")
-        det = _synthesize_deterministic(pkt)
-        for dc in det["comparisons"]:
-            if dc.get("status") == "proposed":
-                comparisons.append(dc)
+        repairs.append("Inserted grounded proposed comparison from evidence packet.")
+        comparisons.append(_build_grounded_proposed_comparison(pkt, creative_recs))
 
     rationale = str(raw_synthesis.get("rationale") or "").strip()
     if not rationale:
         rationale = _synthesize_deterministic(pkt)["rationale"]
         repairs.append("Fallback rationale applied.")
+    else:
+        for m_del in list(_DELIVERY_ID_RE.finditer(rationale)):
+            did_tok = m_del.group(1) if m_del.lastindex else m_del.group(0)
+            if did_tok in del_true_scope:
+                true_sc = del_true_scope[did_tok]
+                win_start = max(0, m_del.start() - 40)
+                win_end = min(len(rationale), m_del.end() + 60)
+                window_txt = rationale[win_start:win_end]
+                bad_scopes = [sc for sc in _SCOPE_ID_RE.findall(window_txt) if sc != true_sc]
+                if bad_scopes:
+                    # Replace mismatched "delivery_X in scope_Y" reference cleanly
+                    fixed_win = window_txt
+                    for bsc in bad_scopes:
+                        fixed_win = fixed_win.replace(f"{did_tok} in {bsc}", f"{bsc}")
+                    if fixed_win == window_txt:
+                        fixed_win = window_txt.replace(did_tok, f"{did_tok} ({true_sc})")
+                    rationale = rationale[:win_start] + fixed_win + rationale[win_end:]
+                    repairs.append(
+                        f"Fixed rationale delivery-scope mismatch for {did_tok} (true {true_sc}, removed {bad_scopes})."
+                    )
 
     row = CaseOutputRow(
         case_id=pkt.request.case_id,

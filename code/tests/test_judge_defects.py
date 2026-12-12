@@ -224,3 +224,60 @@ def test_agentic_tool_calling_loop_with_mock(tmp_path: Path) -> None:
     trace = json.loads((tmp_path / "traces" / "case_01.json").read_text(encoding="utf-8"))
     assert trace["llm"]["agentic_mode"] is True
     assert trace["agentic_tool_calls"][0]["tool"] == "query_placements_and_metrics"
+
+
+def test_outcome_floor_and_single_creative_and_seed_media(tmp_path: Path) -> None:
+    repo = DatasetRepository()
+    reqs = {r.case_id: r for r in repo.load_requests(sample=False)}
+
+    # Test outcome floor enforcement on a synthetic threshold higher than an ad's outcomes
+    req_floor = reqs["case_43"].model_copy(
+        update={
+            "question": "Require at least 15 confirmed outcomes before funding an unproven option."
+        }
+    )
+    sc43, pl43 = evaluate_case_placements(req_floor, repo)
+    plan43 = optimize_allocations(req_floor, sc43, pl43)
+    # ad_41 has 20 outcomes (>=15), ad_42 has 11 (<15) -> only ad_41 is eligible
+    assert all(a.ad_variant_id == "ad_41" for a in plan43.allocations)
+
+    # Test single workspace creative rule (case_126)
+    sc126, pl126 = evaluate_case_placements(reqs["case_126"], repo)
+    plan126 = optimize_allocations(reqs["case_126"], sc126, pl126)
+    assert len({a.ad_variant_id for a in plan126.allocations}) <= 1
+
+    # Test media_index loads pre-enriched gemini_multimodal descriptors from seed when cache is absent
+    empty_cache = tmp_path / "nonexistent" / "media_index.json"
+    idx = build_media_index(repo=repo, cache_path=empty_cache, enrich_with_llm=False)
+    assert len(idx) == 88
+    assert all(v.enrichment_source == "gemini_multimodal" for v in idx.values())
+
+
+def test_grounded_proposed_comparison_replaces_generic_arms(tmp_path: Path) -> None:
+    repo = DatasetRepository()
+    reqs = {r.case_id: r for r in repo.load_requests(sample=False)}
+    idx = build_media_index(repo=repo, cache_path=tmp_path / "m.json", enrich_with_llm=False)
+
+    pkt = gather_case_evidence(reqs["case_55"], repo, idx)
+    row, repairs = verify_and_repair_output(
+        pkt,
+        {
+            "creative_recommendations": [],
+            "comparisons": [
+                {
+                    "status": "proposed",
+                    "comparison_id": None,
+                    "arms": ["Current control creative", "Single-variable treatment creative"],
+                    "varied": ["generic"],
+                    "held_fixed": ["generic"],
+                    "decision_rule": "Switch if better.",
+                }
+            ],
+            "extra_evidence_notes": [],
+            "rationale": "Test ad_46.",
+        },
+    )
+    assert any("Replaced generic proposed-test arms" in r for r in repairs)
+    arms_txt = " ".join(row.comparisons[0]["arms"])
+    assert "Current control creative" not in arms_txt
+    assert "ad_46" in arms_txt
