@@ -27,11 +27,11 @@ Requirements for the initial submission. Each maps cleanly to a roadmap phase.
 
 ### Agent & Output Contract
 
-- [ ] **AGENT-01**: Tool-using campaign agent (`code/main.py`) runs within free-tier LLM rate/token limits using pre-computed evidence packets, disk caching, and exponential backoff
-- [ ] **AGENT-02**: Agent outputs validate against Pydantic v2 schemas matching `dataset/output_json.md` (`null` vs `0`, required keys, compact JSON) with deterministic self-repair on constraint or schema violations
-- [ ] **AGENT-03**: Agent records per-`case_id` traces (tool calls, prompts, responses, token counts) and exact provider/model usage metadata
-- [ ] **OUT-01**: `code/main.py` generates root `output.csv` directly via API with exact 8-column header, 500 rows covering every `case_id` in `marketing_requests.csv`, UTF-8 encoding, and LF line endings
-- [ ] **OUT-02**: Agent passes calibration checks against all 37 sample requests and worked plans in `sample_marketing_requests.csv` / `sample_output.csv`
+- [x] **AGENT-01**: Tool-using campaign agent (`code/main.py`) runs within free-tier LLM rate/token limits using pre-computed evidence packets, disk caching, and exponential backoff
+- [x] **AGENT-02**: Agent outputs validate against Pydantic v2 schemas matching `dataset/output_json.md` (`null` vs `0`, required keys, compact JSON) with deterministic self-repair on constraint or schema violations
+- [x] **AGENT-03**: Agent records per-`case_id` traces (tool calls, prompts, responses, token counts) and exact provider/model usage metadata
+- [x] **OUT-01**: `code/main.py` generates root `output.csv` directly via API with exact 8-column header, 500 rows covering every `case_id` in `marketing_requests.csv`, UTF-8 encoding, and LF line endings
+- [x] **OUT-02**: Agent passes calibration checks against all 37 sample requests and worked plans in `sample_marketing_requests.csv` / `sample_output.csv`
 
 ### Evaluation & Packaging
 
@@ -70,11 +70,11 @@ Deferred / optional enhancements beyond submission requirements.
 | MEDIA-02 | Phase 2 | Complete |
 | AB-01 | Phase 2 | Complete |
 | AB-02 | Phase 2 | Complete |
-| AGENT-01 | Phase 3 | Pending |
-| AGENT-02 | Phase 3 | Pending |
-| AGENT-03 | Phase 3 | Pending |
-| OUT-01 | Phase 3 | Pending |
-| OUT-02 | Phase 3 | Pending |
+| AGENT-01 | Phase 3 | Complete |
+| AGENT-02 | Phase 3 | Complete |
+| AGENT-03 | Phase 3 | Complete |
+| OUT-01 | Phase 3 | Complete |
+| OUT-02 | Phase 3 | Complete |
 | EVAL-01 | Phase 4 | Pending |
 | EVAL-02 | Phase 4 | Pending |
 | USAGE-01 | Phase 4 | Pending |

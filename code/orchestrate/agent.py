@@ -1,0 +1,735 @@
+"""Tool-using Campaign Decision Agent with deterministic verification and trace capture."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from orchestrate.ab_analysis import analyze_case_ab_tests, evaluate_test_feasibility
+from orchestrate.allocator import optimize_allocations
+from orchestrate.config import CODE_DIR
+from orchestrate.creative import get_case_video_segments, get_peer_benchmarks
+from orchestrate.db import DatasetRepository
+from orchestrate.llm_client import CachedLLMClient
+from orchestrate.media_index import build_media_index
+from orchestrate.metrics import evaluate_case_placements
+from orchestrate.models import (
+    ABComparisonSummary,
+    AllocationItem,
+    AllocationPlan,
+    CampaignBrief,
+    CaseScope,
+    DeliveryRow,
+    MarketingRequest,
+    MediaAssetDescriptor,
+    PeerDeliveryBenchmark,
+    PlacementEvaluation,
+    TestFeasibility,
+    VideoSegmentMetric,
+)
+from orchestrate.prompts import SYSTEM_PROMPT
+
+DEFAULT_TRACES_DIR = CODE_DIR / "traces"
+
+
+class CreativeRecOut(BaseModel):
+    ad_variant_id: str | None = None
+    element: str
+    proposed_change: str
+    reference: str | None = None
+    reason: str | None = None
+    source_id: str | None = None
+
+
+class EvidenceRefOut(BaseModel):
+    source_id: str
+    detail: str
+
+
+class CaseOutputRow(BaseModel):
+    case_id: str
+    allocations: list[AllocationItem]
+    unallocated_budget_usd: float | int
+    decision_metrics: list[dict[str, Any]]
+    creative_recommendations: list[dict[str, Any]] = Field(default_factory=list)
+    comparisons: list[dict[str, Any]] = Field(default_factory=list)
+    evidence_refs: list[EvidenceRefOut] = Field(default_factory=list)
+    rationale: str
+
+    def to_csv_dict(self) -> dict[str, str]:
+        return {
+            "case_id": self.case_id,
+            "allocations_json": _compact_json([a.model_dump() for a in self.allocations]),
+            "unallocated_budget_usd": _fmt_num(self.unallocated_budget_usd),
+            "decision_metrics_json": _compact_json(self.decision_metrics),
+            "creative_recommendations_json": _compact_json(self.creative_recommendations),
+            "comparisons_json": _compact_json(self.comparisons),
+            "evidence_refs_json": _compact_json([e.model_dump() for e in self.evidence_refs]),
+            "rationale": " ".join(self.rationale.split()),
+        }
+
+
+def _compact_json(obj: Any) -> str:
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+
+
+def _fmt_num(val: float | int) -> str:
+    if isinstance(val, int):
+        return str(val)
+    if abs(val - round(val)) < 1e-9:
+        return str(int(round(val)))
+    return str(round(val, 2))
+
+
+@dataclass
+class CaseEvidencePacket:
+    request: MarketingRequest
+    brief: CampaignBrief
+    scopes: list[CaseScope]
+    deliveries: list[DeliveryRow]
+    placements: list[PlacementEvaluation]
+    plan: AllocationPlan
+    ab_comparisons: list[ABComparisonSummary]
+    video_segments: list[VideoSegmentMetric]
+    peer_benchmarks: list[PeerDeliveryBenchmark]
+    test_feasibility: TestFeasibility | None
+    ads_by_id: dict[str, Any]
+    media_descriptors: dict[str, MediaAssetDescriptor]
+    allowed_source_ids: set[str]
+    tool_trace: list[dict[str, Any]] = field(default_factory=list)
+
+
+def gather_case_evidence(
+    req: MarketingRequest,
+    repo: DatasetRepository,
+    media_index: dict[str, MediaAssetDescriptor],
+) -> CaseEvidencePacket:
+    """Execute deterministic evidence tools and record tool trace for a case."""
+    tool_trace: list[dict[str, Any]] = []
+
+    brief = repo.get_brief(req.campaign_id)
+    tool_trace.append(
+        {"tool": "get_campaign_brief", "args": {"campaign_id": req.campaign_id}, "result": brief.file_path}
+    )
+
+    scopes, placements = evaluate_case_placements(req, repo)
+    plan = optimize_allocations(req, scopes, placements)
+    scope_ids = [s.scope_id for s in scopes]
+    deliveries = repo.get_deliveries(scope_ids, req.as_of)
+    tool_trace.append(
+        {
+            "tool": "query_placements_and_metrics",
+            "args": {"case_id": req.case_id, "as_of": req.as_of},
+            "result": {
+                "scopes": len(scopes),
+                "placements": len(placements),
+                "allocations": [a.model_dump() for a in plan.allocations],
+                "unallocated_budget_usd": plan.unallocated_budget_usd,
+            },
+        }
+    )
+
+    del_ids = [d.delivery_id for d in deliveries]
+    ab_comparisons = analyze_case_ab_tests(req, del_ids, repo)
+    tool_trace.append(
+        {
+            "tool": "query_ab_comparisons",
+            "args": {"case_id": req.case_id, "as_of": req.as_of},
+            "result": [c.comparison_id for c in ab_comparisons],
+        }
+    )
+
+    video_segments = get_case_video_segments(deliveries, req.as_of, repo)
+    tool_trace.append(
+        {
+            "tool": "query_video_segments",
+            "args": {"deliveries": len(del_ids), "as_of": req.as_of},
+            "result": [s.segment_report_id for s in video_segments],
+        }
+    )
+
+    ads_by_id = repo.get_ads_for_campaign(req.campaign_id)
+    relevant_media: dict[str, MediaAssetDescriptor] = {}
+    for ad in ads_by_id.values():
+        mpath = ad.media_path.replace("\\", "/")
+        if mpath and mpath in media_index:
+            relevant_media[ad.ad_id] = media_index[mpath]
+    tool_trace.append(
+        {
+            "tool": "inspect_creative_assets",
+            "args": {"campaign_id": req.campaign_id},
+            "result": sorted(relevant_media.keys()),
+        }
+    )
+
+    peer_benchmarks = get_peer_benchmarks(req, scopes, repo)
+    tool_trace.append(
+        {
+            "tool": "query_peer_benchmarks",
+            "args": {"campaign_id": req.campaign_id, "as_of": req.as_of},
+            "result": [p.ad.ad_id for p in peer_benchmarks],
+        }
+    )
+
+    active_limits = [p.active_limit for p in placements if p.active_limit is not None]
+    feasibility = evaluate_test_feasibility(
+        req, float(plan.unallocated_budget_usd), active_limits
+    )
+    tool_trace.append(
+        {
+            "tool": "evaluate_test_feasibility",
+            "args": {"unallocated_budget_usd": plan.unallocated_budget_usd},
+            "result": feasibility.model_dump() if feasibility else None,
+        }
+    )
+
+    allowed_ids: set[str] = {req.case_id}
+    allowed_ids.update(s.scope_id for s in scopes)
+    allowed_ids.update(d.delivery_id for d in deliveries)
+    allowed_ids.update(ads_by_id.keys())
+    for p in placements:
+        if p.active_limit:
+            allowed_ids.add(p.active_limit.limit_id)
+        allowed_ids.update(p.outcome_report_ids)
+        allowed_ids.update(p.secondary_report_ids)
+    for cmp in ab_comparisons:
+        allowed_ids.add(cmp.comparison_id)
+        for arm in cmp.arms:
+            allowed_ids.update(arm.delivery_ids)
+            for d in arm.deliveries:
+                if d.outcome_report_id:
+                    allowed_ids.add(d.outcome_report_id)
+                if d.secondary_report_id:
+                    allowed_ids.add(d.secondary_report_id)
+    for seg in video_segments:
+        allowed_ids.add(seg.segment_report_id)
+    for pb in peer_benchmarks:
+        allowed_ids.add(pb.ad.ad_id)
+        allowed_ids.add(pb.scope.scope_id)
+        allowed_ids.add(pb.delivery.delivery_id)
+        if pb.outcome_report_id:
+            allowed_ids.add(pb.outcome_report_id)
+        if pb.secondary_report_id:
+            allowed_ids.add(pb.secondary_report_id)
+
+    return CaseEvidencePacket(
+        request=req,
+        brief=brief,
+        scopes=scopes,
+        deliveries=deliveries,
+        placements=placements,
+        plan=plan,
+        ab_comparisons=ab_comparisons,
+        video_segments=video_segments,
+        peer_benchmarks=peer_benchmarks,
+        test_feasibility=feasibility,
+        ads_by_id=ads_by_id,
+        media_descriptors=relevant_media,
+        allowed_source_ids=allowed_ids,
+        tool_trace=tool_trace,
+    )
+
+
+def _build_decision_metrics_json(pkt: CaseEvidencePacket) -> list[dict[str, Any]]:
+    """Build exact decision_metrics_json list for all eligible scopes."""
+    rows: list[dict[str, Any]] = []
+    for p in pkt.placements:
+        if not p.eligible:
+            continue
+        sec_dict: dict[str, Any] = {
+            "name": p.secondary.name,
+            "unit": p.secondary.unit,
+            "value": p.secondary.value,
+            "status": p.secondary.status,
+            "limit": p.secondary.limit,
+            "operator": p.secondary.operator,
+            "meets_limit": p.secondary.meets_limit,
+        }
+        if p.secondary.numerator is not None and p.secondary.denominator is not None:
+            sec_dict["numerator"] = p.secondary.numerator
+            sec_dict["denominator"] = p.secondary.denominator
+
+        rows.append(
+            {
+                "ad_variant_id": p.ad_variant_id,
+                "scope": {"scope_id": p.scope_id},
+                "spend_usd": p.spend_usd,
+                "qualifying_outcomes": p.qualifying_outcomes,
+                "primary": p.primary.model_dump(),
+                "secondary": sec_dict,
+            }
+        )
+    return rows
+
+
+def _build_deterministic_evidence_refs(pkt: CaseEvidencePacket) -> list[EvidenceRefOut]:
+    refs: list[EvidenceRefOut] = []
+    seen: set[str] = set()
+
+    def add_ref(sid: str, detail: str) -> None:
+        if sid in pkt.allowed_source_ids and sid not in seen:
+            seen.add(sid)
+            refs.append(EvidenceRefOut(source_id=sid, detail=detail))
+
+    req = pkt.request
+    add_ref(
+        req.case_id,
+        f"Objective {req.objective}, budget ${req.budget_usd:g}, cutoff {req.as_of}, limit {req.secondary_metric} {req.secondary_operator} {req.secondary_limit_pct:g}%.",
+    )
+
+    for s in pkt.scopes:
+        loc = s.region or s.country
+        if s.eligible == 1:
+            cap_txt = f"spend cap ${s.max_spend_usd:g}" if s.max_spend_usd is not None else "no scope cap"
+            add_ref(s.scope_id, f"Eligible placement in {loc} ({s.platform}/{s.channel}); {cap_txt}.")
+        else:
+            add_ref(s.scope_id, f"Ineligible scope in {loc} ({s.audience}).")
+
+    for p in pkt.placements:
+        if not p.eligible:
+            continue
+        if p.active_limit:
+            add_ref(p.active_limit.limit_id, p.active_limit.reason[:180])
+        for oid in p.outcome_report_ids:
+            add_ref(
+                oid,
+                f"Outcome report for {p.ad_variant_id} in {p.scope_id}: {p.qualifying_outcomes} qualifying outcomes (status {p.primary.status}).",
+            )
+        for sid in p.secondary_report_ids:
+            if p.secondary.status == "pending":
+                add_ref(sid, f"{p.secondary.name} pending (settles {p.secondary.settles_on}).")
+            else:
+                add_ref(
+                    sid,
+                    f"{p.secondary.name}: {p.secondary.numerator} of {p.secondary.denominator} ({p.secondary.value}%).",
+                )
+        for did in p.delivery_ids[:2]:
+            d = next((x for x in pkt.deliveries if x.delivery_id == did), None)
+            if d:
+                add_ref(
+                    did,
+                    f"{d.ad_id} ran in {d.scope_id} on {d.delivery_date}: ${d.spend_usd:g} spend, {d.impressions} impressions, {d.clicks} clicks.",
+                )
+
+    for cmp in pkt.ab_comparisons:
+        add_ref(cmp.comparison_id, f"Completed A/B comparison across {len(cmp.arms)} arms (reported {cmp.reported_on}).")
+
+    for seg in pkt.video_segments[:4]:
+        add_ref(
+            seg.segment_report_id,
+            f"{seg.ad_id} segment {seg.timestamp_range}: {seg.playbacks_at_start} starts, {seg.cta_clicks or 0} CTA clicks.",
+        )
+
+    return refs
+
+
+def _wants_proposed_test(question: str) -> bool:
+    q = question.lower()
+    return any(
+        k in q
+        for k in (
+            "propose",
+            "recommend a follow-up",
+            "follow-up",
+            "design a",
+            "controlled test",
+            "what to test next",
+            "future test",
+            "creative test",
+            "a/b test",
+            "experiment",
+            "test that",
+            "compare cta clicks",
+            "opening edit",
+            "opening-shot test",
+        )
+    )
+
+
+def _wants_creative_rec(question: str) -> bool:
+    q = question.lower()
+    return any(
+        k in q
+        for k in (
+            "creative",
+            "opening",
+            "timestamp",
+            "copy",
+            "sentence",
+            "video",
+            "image",
+            "still",
+            "brief",
+            "edit",
+            "peer",
+            "cta",
+            "wording",
+        )
+    )
+
+
+def _synthesize_deterministic(pkt: CaseEvidencePacket) -> dict[str, Any]:
+    """Deterministic fallback synthesis for comparisons, creative recs, and rationale."""
+    req = pkt.request
+    comparisons: list[dict[str, Any]] = []
+    creative_recs: list[dict[str, Any]] = []
+
+    for cmp in pkt.ab_comparisons:
+        arm_ids = [a.arm_id for a in cmp.arms]
+        varied = [cmp.arms[0].changed_element] if cmp.arms else []
+        held_fixed = [cmp.arms[0].held_fixed] if cmp.arms else []
+        arm_notes = []
+        for a in cmp.arms:
+            p_str = f"{a.pooled_primary_value}" if a.pooled_primary_value is not None else a.pooled_primary_status
+            s_str = (
+                f"{a.pooled_secondary_value}% ({'passes' if a.pooled_meets_limit else 'fails'} {req.secondary_limit_pct:g}%)"
+                if a.pooled_secondary_value is not None
+                else a.pooled_secondary_status
+            )
+            pool_tag = "" if a.pooling_valid else " [pooling invalid across deliveries]"
+            arm_notes.append(
+                f"{a.arm_id} ({','.join(a.ad_ids)}): spend ${a.pooled_spend_usd:g}, outcomes {a.pooled_qualifying_outcomes}, primary={p_str}, secondary={s_str}{pool_tag}"
+            )
+        comparisons.append(
+            {
+                "status": "analyzed",
+                "comparison_id": cmp.comparison_id,
+                "arms": arm_ids,
+                "varied": varied,
+                "held_fixed": held_fixed,
+                "finding": "; ".join(arm_notes),
+            }
+        )
+
+    best_seg = max(
+        pkt.video_segments,
+        key=lambda s: (s.cta_clicks_per_100_starts or 0.0, -(s.segment_start_ms)),
+        default=None,
+    )
+
+    if _wants_creative_rec(req.question):
+        winner_ad = pkt.plan.allocations[0].ad_variant_id if pkt.plan.allocations else None
+        if best_seg is not None:
+            creative_recs.append(
+                {
+                    "ad_variant_id": best_seg.ad_id,
+                    "element": "video opening",
+                    "reference": best_seg.timestamp_range,
+                    "proposed_change": (
+                        f"Test moving the {best_seg.timestamp_range} segment to the opening frame "
+                        f"({best_seg.cta_clicks or 0} CTA clicks across {best_seg.playbacks_at_start} starts, "
+                        f"{best_seg.cta_clicks_per_100_starts or 0:.2f} per 100 starts)."
+                    ),
+                    "source_id": best_seg.segment_report_id,
+                }
+            )
+        elif winner_ad and winner_ad in pkt.ads_by_id:
+            ad = pkt.ads_by_id[winner_ad]
+            creative_recs.append(
+                {
+                    "ad_variant_id": winner_ad,
+                    "element": "ad copy / visual",
+                    "reference": (ad.ad_copy or "")[:120] or None,
+                    "proposed_change": f"Test a focused single-variable variation on {winner_ad} keeping audience, offer, and CTA fixed.",
+                    "source_id": winner_ad,
+                }
+            )
+
+    if _wants_proposed_test(req.question) or pkt.test_feasibility is not None:
+        prop: dict[str, Any] = {
+            "status": "proposed",
+            "comparison_id": None,
+            "arms": ["Current control creative", "Single-variable treatment creative"],
+            "varied": ["single targeted creative element"],
+            "held_fixed": ["audience", "placement", "offer", "CTA", "arm spend"],
+            "decision_rule": (
+                f"Switch only if the treatment improves {req.objective} and "
+                f"{req.secondary_metric} stays {req.secondary_operator} {req.secondary_limit_pct:g}% after both arms settle."
+            ),
+        }
+        if pkt.test_feasibility is not None:
+            if pkt.test_feasibility.estimated_cost_usd is not None:
+                prop["estimated_cost_usd"] = _clean_or_float(pkt.test_feasibility.estimated_cost_usd)
+                prop["available_for_test_usd"] = _clean_or_float(pkt.test_feasibility.available_for_test_usd)
+                prop["fits_budget"] = pkt.test_feasibility.fits_budget
+            if pkt.test_feasibility.fits_deadline is not None:
+                prop["fits_deadline"] = pkt.test_feasibility.fits_deadline
+        comparisons.append(prop)
+
+    # Concise rationale
+    if pkt.plan.allocations:
+        alloc_desc = ", ".join(
+            f"{a.ad_variant_id} in {a.scope.scope_id} (${a.allocation_usd})"
+            for a in pkt.plan.allocations
+        )
+        rat_parts = [f"Allocate {alloc_desc}; ${pkt.plan.unallocated_budget_usd} remains unallocated."]
+    else:
+        rat_parts = [f"Leave the full ${req.budget_usd:g} budget unallocated because no eligible placement meets {req.objective} and {req.secondary_metric} {req.secondary_operator} {req.secondary_limit_pct:g}% by {req.as_of}."]
+
+    pending_cnt = sum(
+        1 for p in pkt.placements if p.eligible and (p.primary.status == "pending" or p.secondary.status == "pending")
+    )
+    if pending_cnt:
+        rat_parts.append(f"{pending_cnt} placement(s) remain pending at cutoff {req.as_of} and cannot justify spend today.")
+    if pkt.test_feasibility and pkt.test_feasibility.notes:
+        rat_parts.extend(pkt.test_feasibility.notes)
+
+    return {
+        "creative_recommendations": creative_recs,
+        "comparisons": comparisons,
+        "extra_evidence_notes": [],
+        "rationale": " ".join(rat_parts),
+    }
+
+
+def _clean_or_float(v: float) -> float | int:
+    if abs(v - round(v)) < 1e-9:
+        return int(round(v))
+    return round(v, 2)
+
+
+def _compact_evidence_for_llm(pkt: CaseEvidencePacket) -> str:
+    """Serialize a token-lean JSON evidence packet for the LLM."""
+    payload = {
+        "request": pkt.request.model_dump(),
+        "brief_summary": pkt.brief.markdown[:900],
+        "scopes": [
+            {
+                "scope_id": s.scope_id,
+                "country": s.country,
+                "region": s.region,
+                "audience": s.audience,
+                "platform": s.platform,
+                "channel": s.channel,
+                "language": s.language,
+                "eligible": s.eligible,
+                "max_spend_usd": s.max_spend_usd,
+            }
+            for s in pkt.scopes
+        ],
+        "verified_allocations": [a.model_dump() for a in pkt.plan.allocations],
+        "unallocated_budget_usd": pkt.plan.unallocated_budget_usd,
+        "placements": [
+            {
+                "ad_variant_id": p.ad_variant_id,
+                "scope_id": p.scope_id,
+                "eligible": p.eligible,
+                "effective_cap_usd": p.effective_cap_usd,
+                "spend_usd": p.spend_usd,
+                "qualifying_outcomes": p.qualifying_outcomes,
+                "funnel_events": p.funnel_events,
+                "primary": p.primary.model_dump(),
+                "secondary": p.secondary.model_dump(),
+                "active_limit": p.active_limit.model_dump() if p.active_limit else None,
+                "projected_outcomes": p.projected_outcomes,
+                "projected_net_value": p.projected_net_value,
+            }
+            for p in pkt.placements
+        ],
+        "ads": {
+            aid: {
+                "ad_source": ad.ad_source,
+                "brand": ad.brand,
+                "ad_copy": ad.ad_copy,
+                "cta": ad.cta,
+                "media_summary": pkt.media_descriptors[aid].visual_summary
+                if aid in pkt.media_descriptors
+                else None,
+                "key_scenes": pkt.media_descriptors[aid].key_scenes
+                if aid in pkt.media_descriptors
+                else [],
+            }
+            for aid, ad in pkt.ads_by_id.items()
+        },
+        "ab_comparisons": [c.model_dump() for c in pkt.ab_comparisons],
+        "video_segments": [s.model_dump() for s in pkt.video_segments],
+        "peer_benchmarks": [
+            {
+                "ad_id": pb.ad.ad_id,
+                "brand": pb.ad.brand,
+                "ad_copy": pb.ad.ad_copy,
+                "country": pb.scope.country,
+                "region": pb.scope.region,
+                "audience": pb.scope.audience,
+                "outcome_event": pb.outcome_event,
+                "cost_per_outcome": pb.cost_per_outcome,
+                "secondary_value": pb.secondary_value,
+                "comparable_notes": pb.comparable_notes,
+            }
+            for pb in pkt.peer_benchmarks
+        ],
+        "test_feasibility": pkt.test_feasibility.model_dump() if pkt.test_feasibility else None,
+        "allowed_source_ids": sorted(pkt.allowed_source_ids),
+    }
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+
+def verify_and_repair_output(
+    pkt: CaseEvidencePacket,
+    raw_synthesis: dict[str, Any],
+) -> tuple[CaseOutputRow, list[str]]:
+    """Enforce deterministic contracts, filter invalid citations, and repair feasibility fields."""
+    repairs: list[str] = []
+
+    decision_metrics = _build_decision_metrics_json(pkt)
+    refs = _build_deterministic_evidence_refs(pkt)
+    seen_refs = {r.source_id for r in refs}
+
+    for extra in raw_synthesis.get("extra_evidence_notes") or []:
+        sid = str(extra.get("source_id", "")).strip()
+        detail = str(extra.get("detail", "")).strip()
+        if sid in pkt.allowed_source_ids and detail and sid not in seen_refs:
+            seen_refs.add(sid)
+            refs.append(EvidenceRefOut(source_id=sid, detail=detail))
+        elif sid and sid not in pkt.allowed_source_ids:
+            repairs.append(f"Dropped unverified source_id '{sid}'.")
+
+    # Sanitize creative recommendations
+    creative_recs: list[dict[str, Any]] = []
+    for item in raw_synthesis.get("creative_recommendations") or []:
+        if not isinstance(item, dict):
+            continue
+        ad_id = item.get("ad_variant_id")
+        if ad_id is not None and ad_id not in pkt.ads_by_id:
+            repairs.append(f"Nullified unknown creative ad_variant_id '{ad_id}'.")
+            ad_id = None
+        src = item.get("source_id")
+        if src is not None and src not in pkt.allowed_source_ids:
+            repairs.append(f"Removed unknown creative source_id '{src}'.")
+            src = None
+        cleaned = {
+            "ad_variant_id": ad_id,
+            "element": str(item.get("element") or "creative"),
+            "proposed_change": str(item.get("proposed_change") or ""),
+        }
+        if item.get("reference"):
+            cleaned["reference"] = str(item["reference"])
+        if item.get("reason"):
+            cleaned["reason"] = str(item["reason"])
+        if src:
+            cleaned["source_id"] = src
+        if cleaned["proposed_change"]:
+            creative_recs.append(cleaned)
+
+    # Sanitize comparisons and enforce deterministic feasibility fields
+    comparisons: list[dict[str, Any]] = []
+    valid_cmp_ids = {c.comparison_id for c in pkt.ab_comparisons}
+    for comp in raw_synthesis.get("comparisons") or []:
+        if not isinstance(comp, dict):
+            continue
+        status = comp.get("status")
+        if status not in ("analyzed", "proposed"):
+            continue
+        cmp_id = comp.get("comparison_id")
+        if status == "analyzed" and cmp_id not in valid_cmp_ids:
+            repairs.append(f"Dropped unverified analyzed comparison_id '{cmp_id}'.")
+            continue
+        if status == "proposed":
+            cmp_id = None
+
+        entry: dict[str, Any] = {
+            "status": status,
+            "comparison_id": cmp_id,
+            "arms": [str(x) for x in (comp.get("arms") or [])],
+            "varied": [str(x) for x in (comp.get("varied") or [])],
+            "held_fixed": [str(x) for x in (comp.get("held_fixed") or [])],
+        }
+        if status == "analyzed":
+            entry["finding"] = str(comp.get("finding") or "")
+        else:
+            entry["decision_rule"] = str(
+                comp.get("decision_rule")
+                or f"Switch if primary objective improves and {pkt.request.secondary_metric} remains {pkt.request.secondary_operator} {pkt.request.secondary_limit_pct:g}%."
+            )
+            if pkt.test_feasibility is not None:
+                if pkt.test_feasibility.estimated_cost_usd is not None:
+                    entry["estimated_cost_usd"] = _clean_or_float(pkt.test_feasibility.estimated_cost_usd)
+                    entry["available_for_test_usd"] = _clean_or_float(pkt.test_feasibility.available_for_test_usd)
+                    entry["fits_budget"] = pkt.test_feasibility.fits_budget
+                if pkt.test_feasibility.fits_deadline is not None:
+                    entry["fits_deadline"] = pkt.test_feasibility.fits_deadline
+        comparisons.append(entry)
+
+    # Ensure every visible analyzed A/B test is represented if the question relates to comparisons
+    represented_cmps = {c.get("comparison_id") for c in comparisons if c.get("status") == "analyzed"}
+    for cmp in pkt.ab_comparisons:
+        if cmp.comparison_id not in represented_cmps:
+            repairs.append(f"Inserted missing analyzed comparison {cmp.comparison_id}.")
+            det = _synthesize_deterministic(pkt)
+            for dc in det["comparisons"]:
+                if dc.get("comparison_id") == cmp.comparison_id:
+                    comparisons.insert(0, dc)
+
+    rationale = str(raw_synthesis.get("rationale") or "").strip()
+    if not rationale:
+        rationale = _synthesize_deterministic(pkt)["rationale"]
+        repairs.append("Fallback rationale applied.")
+
+    row = CaseOutputRow(
+        case_id=pkt.request.case_id,
+        allocations=pkt.plan.allocations,
+        unallocated_budget_usd=pkt.plan.unallocated_budget_usd,
+        decision_metrics=decision_metrics,
+        creative_recommendations=creative_recs,
+        comparisons=comparisons,
+        evidence_refs=refs,
+        rationale=rationale,
+    )
+    return row, repairs
+
+
+def run_case(
+    req: MarketingRequest,
+    repo: DatasetRepository,
+    media_index: dict[str, MediaAssetDescriptor],
+    llm: CachedLLMClient,
+    traces_dir: Path | None = DEFAULT_TRACES_DIR,
+) -> CaseOutputRow:
+    """Run full agent pipeline for a single MarketingRequest and persist trace."""
+    pkt = gather_case_evidence(req, repo, media_index)
+    llm_meta: dict[str, Any] = {"provider": llm.provider, "model": llm.model, "used_live_llm": False}
+
+    if llm.is_live_llm:
+        user_prompt = f"EVIDENCE_PACKET:\n{_compact_evidence_for_llm(pkt)}"
+        try:
+            res = llm.generate_json(SYSTEM_PROMPT, user_prompt)
+            raw_synthesis = json.loads(res.text)
+            llm_meta.update(
+                {
+                    "used_live_llm": True,
+                    "input_tokens": res.input_tokens,
+                    "output_tokens": res.output_tokens,
+                    "cached": res.cached,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            raw_synthesis = _synthesize_deterministic(pkt)
+            llm_meta["fallback_error"] = str(exc)
+    else:
+        raw_synthesis = _synthesize_deterministic(pkt)
+        llm.ledger.record("deterministic", "deterministic-engine", 0, 0, cached=False)
+
+    row, repairs = verify_and_repair_output(pkt, raw_synthesis)
+
+    if traces_dir is not None:
+        traces_dir.mkdir(parents=True, exist_ok=True)
+        trace_payload = {
+            "case_id": req.case_id,
+            "campaign_id": req.campaign_id,
+            "as_of": req.as_of,
+            "tool_calls": pkt.tool_trace,
+            "llm": llm_meta,
+            "repairs": repairs,
+            "output": row.to_csv_dict(),
+        }
+        (traces_dir / f"{req.case_id}.json").write_text(
+            json.dumps(trace_payload, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    return row
